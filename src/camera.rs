@@ -22,7 +22,8 @@ pub struct OverlayCamera;
 
 #[derive(Clone, Resource)]
 pub struct CameraController {
-    pub dragging: bool,
+    /// The mouse button currently driving a pan drag, if any.
+    pub drag_button: Option<MouseButton>,
     pub last_cursor_position: Option<Vec2>,
 
     pub target_position: Vec3,
@@ -44,7 +45,7 @@ pub struct CameraController {
 impl Default for CameraController {
     fn default() -> Self {
         Self {
-            dragging: false,
+            drag_button: None,
             last_cursor_position: None,
             target_position: Vec3::ZERO,
             current_position: Vec3::ZERO,
@@ -57,6 +58,77 @@ impl Default for CameraController {
             editor_mode: false,
             canvas_rect: None,
         }
+    }
+}
+
+impl CameraController {
+    /// Handles a mouse button event for camera panning.
+    pub fn on_mouse_button(
+        &mut self,
+        button: MouseButton,
+        state: ButtonState,
+        space_held: bool,
+        over_ui: bool,
+        cursor_pos: Option<Vec2>,
+    ) {
+        let is_pan_button = if self.editor_mode {
+            button == MouseButton::Middle
+                || button == MouseButton::Right
+                || (button == MouseButton::Left && space_held)
+        } else {
+            button == MouseButton::Left
+        };
+        match state {
+            ButtonState::Pressed if self.drag_button.is_none() && is_pan_button && !over_ui => {
+                self.drag_button = Some(button);
+                // Seed from the press position so the first move yields a delta.
+                self.last_cursor_position = cursor_pos;
+            }
+            ButtonState::Released if self.drag_button == Some(button) => {
+                self.drag_button = None;
+                self.last_cursor_position = None;
+            }
+            _ => {}
+        }
+    }
+
+    /// Applies a pointer move to the active pan drag.
+    pub fn on_cursor_moved(&mut self, position: Vec2) {
+        if self.drag_button.is_some() {
+            if let Some(last_position) = self.last_cursor_position {
+                let delta = position - last_position;
+                // Invert X for natural map movement.
+                self.target_position += Vec3::new(
+                    -delta.x * self.drag_sensitivity * self.current_zoom,
+                    delta.y * self.drag_sensitivity * self.current_zoom,
+                    0.0,
+                );
+            }
+            self.last_cursor_position = Some(position);
+        } else {
+            self.last_cursor_position = None;
+        }
+    }
+
+    /// Pans the camera with keyboard input in editor mode.
+    pub fn on_keyboard_pan(&mut self, pan: Vec2, dt: f32) {
+        if !self.editor_mode || pan == Vec2::ZERO {
+            return;
+        }
+        let speed = 600.0 * self.current_zoom * dt;
+        self.target_position += (pan.normalize() * speed).extend(0.0);
+    }
+
+    /// Applies a wheel event to the target zoom.
+    pub fn on_scroll(&mut self, delta: f32, unit: MouseScrollUnit) {
+        let scroll_amount = match unit {
+            MouseScrollUnit::Line => delta,
+            MouseScrollUnit::Pixel => delta / 16.0,
+        };
+        let zoom_delta = scroll_amount * self.zoom_sensitivity;
+        self.target_zoom -= zoom_delta;
+        let min_zoom = if self.editor_mode { 0.25 } else { 1.0 };
+        self.target_zoom = self.target_zoom.clamp(min_zoom, 20.0);
     }
 }
 
@@ -136,61 +208,27 @@ pub fn camera_controller_system(
         mut egui_contexts,
     } = input;
     let EguiInputState {
+        cursor_pos,
         over_ui: is_over_egui,
         wants_keyboard,
-        ..
     } = egui_input_state(&windows, &mut egui_contexts, state.canvas_rect);
 
     let space_held = keys.pressed(KeyCode::Space);
-
     for event in mouse_button_input_events.read() {
-        let is_pan_button = if state.editor_mode {
-            event.button == MouseButton::Middle
-                || event.button == MouseButton::Right
-                || (event.button == MouseButton::Left && space_held)
-        } else {
-            event.button == MouseButton::Left
-        };
-
-        match event.state {
-            ButtonState::Pressed if is_pan_button && !is_over_egui => {
-                state.dragging = true;
-            }
-            ButtonState::Released
-                if (!state.editor_mode && event.button == MouseButton::Left)
-                    || (state.editor_mode
-                        && matches!(
-                            event.button,
-                            MouseButton::Middle | MouseButton::Right | MouseButton::Left
-                        )) =>
-            {
-                state.dragging = false;
-                state.last_cursor_position = None;
-            }
-            _ => {}
-        }
+        state.on_mouse_button(
+            event.button,
+            event.state,
+            space_held,
+            is_over_egui,
+            cursor_pos,
+        );
     }
 
     for event in cursor_moved_events.read() {
-        let current_position = event.position;
-        if state.dragging {
-            if let Some(last_position) = state.last_cursor_position {
-                let delta = current_position - last_position;
-                // invert x for natural movement direction
-                let world_delta = Vec3::new(
-                    -delta.x * state.drag_sensitivity * state.current_zoom,
-                    delta.y * state.drag_sensitivity * state.current_zoom,
-                    0.0,
-                );
-                state.target_position += world_delta;
-            }
-            state.last_cursor_position = Some(current_position);
-        } else {
-            state.last_cursor_position = None;
-        }
+        state.on_cursor_moved(event.position);
     }
 
-    if state.editor_mode && !wants_keyboard {
+    if !wants_keyboard {
         let mut pan = Vec2::ZERO;
         if keys.pressed(KeyCode::KeyW) || keys.pressed(KeyCode::ArrowUp) {
             pan.y += 1.0;
@@ -204,22 +242,12 @@ pub fn camera_controller_system(
         if keys.pressed(KeyCode::KeyD) || keys.pressed(KeyCode::ArrowRight) {
             pan.x += 1.0;
         }
-        if pan != Vec2::ZERO {
-            let speed = 600.0 * state.current_zoom * time.delta_secs();
-            state.target_position += (pan.normalize() * speed).extend(0.0);
-        }
+        state.on_keyboard_pan(pan, time.delta_secs());
     }
 
-    let min_zoom = if state.editor_mode { 0.25 } else { 1.0 };
     for event in mouse_wheel_events.read() {
         if !is_over_egui {
-            let scroll_amount = match event.unit {
-                MouseScrollUnit::Line => event.y,
-                MouseScrollUnit::Pixel => event.y / 16.0,
-            };
-            let zoom_delta = scroll_amount * state.zoom_sensitivity;
-            state.target_zoom -= zoom_delta;
-            state.target_zoom = state.target_zoom.clamp(min_zoom, 20.0);
+            state.on_scroll(event.y, event.unit);
         }
     }
 }
@@ -330,5 +358,156 @@ mod tests {
             None,
             Some(Vec2::new(150.0, 50.0))
         ));
+    }
+
+    #[test]
+    fn viewer_mode_pans_on_left_drag_but_ignores_ui_presses() {
+        let mut controller = CameraController::default();
+        controller.on_mouse_button(
+            MouseButton::Left,
+            ButtonState::Pressed,
+            false,
+            true,
+            Some(Vec2::new(10.0, 10.0)),
+        );
+        assert_eq!(controller.drag_button, None);
+        controller.on_cursor_moved(Vec2::new(20.0, 10.0));
+        assert_eq!(controller.target_position, Vec3::ZERO);
+
+        controller.on_mouse_button(
+            MouseButton::Middle,
+            ButtonState::Pressed,
+            false,
+            false,
+            Some(Vec2::new(10.0, 10.0)),
+        );
+        assert_eq!(controller.drag_button, None);
+
+        controller.on_mouse_button(
+            MouseButton::Left,
+            ButtonState::Pressed,
+            false,
+            false,
+            Some(Vec2::new(10.0, 10.0)),
+        );
+        assert_eq!(controller.drag_button, Some(MouseButton::Left));
+        controller.on_cursor_moved(Vec2::new(20.0, 15.0));
+        assert_eq!(controller.target_position, Vec3::new(-10.0, 5.0, 0.0));
+
+        controller.on_mouse_button(MouseButton::Left, ButtonState::Released, false, false, None);
+        assert_eq!(controller.drag_button, None);
+        controller.on_cursor_moved(Vec2::new(30.0, 15.0));
+        assert_eq!(controller.target_position, Vec3::new(-10.0, 5.0, 0.0));
+    }
+
+    #[test]
+    fn editor_mode_pans_with_middle_and_ignores_unrelated_release() {
+        let mut controller = CameraController {
+            editor_mode: true,
+            ..CameraController::default()
+        };
+        controller.on_mouse_button(
+            MouseButton::Middle,
+            ButtonState::Pressed,
+            false,
+            false,
+            Some(Vec2::ZERO),
+        );
+        assert_eq!(controller.drag_button, Some(MouseButton::Middle));
+
+        // Releasing an unrelated button must not cancel the active drag.
+        controller.on_mouse_button(MouseButton::Left, ButtonState::Released, false, false, None);
+        assert_eq!(controller.drag_button, Some(MouseButton::Middle));
+        controller.on_cursor_moved(Vec2::new(5.0, -2.0));
+        assert_eq!(controller.target_position, Vec3::new(-5.0, -2.0, 0.0));
+
+        controller.on_mouse_button(
+            MouseButton::Middle,
+            ButtonState::Released,
+            false,
+            false,
+            None,
+        );
+        assert_eq!(controller.drag_button, None);
+
+        controller.on_mouse_button(
+            MouseButton::Right,
+            ButtonState::Pressed,
+            false,
+            false,
+            Some(Vec2::ZERO),
+        );
+        assert_eq!(controller.drag_button, Some(MouseButton::Right));
+        controller.on_mouse_button(
+            MouseButton::Right,
+            ButtonState::Released,
+            false,
+            false,
+            None,
+        );
+
+        controller.on_mouse_button(
+            MouseButton::Left,
+            ButtonState::Pressed,
+            false,
+            false,
+            Some(Vec2::ZERO),
+        );
+        assert_eq!(controller.drag_button, None);
+        controller.on_mouse_button(
+            MouseButton::Left,
+            ButtonState::Pressed,
+            true,
+            false,
+            Some(Vec2::ZERO),
+        );
+        assert_eq!(controller.drag_button, Some(MouseButton::Left));
+    }
+
+    #[test]
+    fn keyboard_pan_normalizes_diagonal_and_scales_with_zoom() {
+        let mut controller = CameraController {
+            editor_mode: true,
+            current_zoom: 2.0,
+            ..CameraController::default()
+        };
+        controller.on_keyboard_pan(Vec2::new(1.0, 0.0), 0.5);
+        assert!((controller.target_position.x - 600.0).abs() < 1e-4);
+        assert_eq!(controller.target_position.y, 0.0);
+
+        let before = controller.target_position;
+        controller.on_keyboard_pan(Vec2::new(1.0, 1.0), 0.5);
+        let after = controller.target_position;
+        let delta = after - before;
+        let expected = 600.0 / 2.0_f32.sqrt();
+        assert!((delta.x - expected).abs() < 1e-3);
+        assert!((delta.y - expected).abs() < 1e-3);
+        controller.on_keyboard_pan(Vec2::ZERO, 1.0);
+        assert_eq!(controller.target_position, after);
+
+        let mut viewer = CameraController::default();
+        viewer.on_keyboard_pan(Vec2::new(1.0, 0.0), 1.0);
+        assert_eq!(viewer.target_position, Vec3::ZERO);
+    }
+
+    #[test]
+    fn scroll_updates_and_clamps_zoom_per_mode_and_unit() {
+        let mut viewer = CameraController::default();
+        viewer.on_scroll(-10.0, MouseScrollUnit::Line);
+        assert!((viewer.target_zoom - 3.5).abs() < 1e-6);
+        viewer.on_scroll(100.0, MouseScrollUnit::Pixel);
+        assert!((viewer.target_zoom - 1.9375).abs() < 1e-6);
+        viewer.on_scroll(100.0, MouseScrollUnit::Line);
+        assert_eq!(viewer.target_zoom, 1.0);
+
+        let mut editor = CameraController {
+            editor_mode: true,
+            target_zoom: 0.5,
+            ..CameraController::default()
+        };
+        editor.on_scroll(100.0, MouseScrollUnit::Line);
+        assert_eq!(editor.target_zoom, 0.25);
+        editor.on_scroll(-1000.0, MouseScrollUnit::Line);
+        assert_eq!(editor.target_zoom, 20.0);
     }
 }
