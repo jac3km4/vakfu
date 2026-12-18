@@ -123,6 +123,9 @@ pub struct MapRenderer {
     available_layers: Vec<u8>,
     /// Group keys used by the current map's elements, for the group filters.
     available_groups: Vec<i32>,
+    definition_counts: BTreeMap<i32, u32>,
+    layer_counts: BTreeMap<u8, u32>,
+    group_counts: BTreeMap<i32, u32>,
     /// Group resolved under the camera centre by [`group_fade_system`].
     active_camera_group: i32,
     /// Altitude-order counts per cell, for exact placement lookup.
@@ -148,6 +151,39 @@ pub struct RenderableSpec<'a> {
     pub color: LinearRgba,
     /// Active time-of-day lighting used to shade the new element.
     pub lighting: &'a LightingState,
+}
+
+/// Increments a catalog reference count, inserting the key on its first use.
+fn increment_catalog_key<K: Ord + Copy>(
+    counts: &mut BTreeMap<K, u32>,
+    sorted: &mut Vec<K>,
+    key: K,
+) {
+    let count = counts.entry(key).or_insert(0);
+    if *count == 0 {
+        let index = sorted.binary_search(&key).unwrap_or_else(|index| index);
+        sorted.insert(index, key);
+    }
+    *count += 1;
+}
+
+/// Decrements a catalog reference count, removing the key once unused.
+fn decrement_catalog_key<K: Ord + Copy>(
+    counts: &mut BTreeMap<K, u32>,
+    sorted: &mut Vec<K>,
+    key: K,
+) {
+    let Some(count) = counts.get_mut(&key) else {
+        return;
+    };
+    if *count > 1 {
+        *count -= 1;
+        return;
+    }
+    counts.remove(&key);
+    if let Ok(index) = sorted.binary_search(&key) {
+        sorted.remove(index);
+    }
 }
 
 /// Multiplies `color`'s RGB channels by a light colour, preserving alpha.
@@ -189,9 +225,9 @@ impl MapRenderer {
         let mut min_y = f32::INFINITY;
         let mut max_y = f32::NEG_INFINITY;
 
-        let mut used_defs_set = HashSet::new();
-        let mut layers_set = HashSet::new();
-        let mut groups_set = HashSet::new();
+        let mut definition_counts: BTreeMap<i32, u32> = BTreeMap::new();
+        let mut layer_counts: BTreeMap<u8, u32> = BTreeMap::new();
+        let mut group_counts: BTreeMap<i32, u32> = BTreeMap::new();
         let mut uid_envelopes = HashMap::with_capacity(elements.len());
         let mut next_uid = 1u64;
 
@@ -250,10 +286,6 @@ impl MapRenderer {
                 let uid = next_uid;
                 next_uid += 1;
 
-                used_defs_set.insert(elem.definition_id());
-                layers_set.insert(group.layer());
-                groups_set.insert(group.key());
-
                 let renderable = Renderable {
                     uid,
                     definition_id: elem.definition_id(),
@@ -292,21 +324,20 @@ impl MapRenderer {
             Vec2::new((min_x + max_x) * 0.5, (min_y + max_y) * 0.5)
         };
 
-        let mut used_definitions: Vec<i32> = used_defs_set.into_iter().collect();
-        used_definitions.sort_unstable();
-        let mut available_layers: Vec<u8> = layers_set.into_iter().collect();
-        available_layers.sort_unstable();
-        let mut available_groups: Vec<i32> = groups_set.into_iter().collect();
-        available_groups.sort_unstable();
-
         let mut cell_altitudes: HashMap<(i32, i32), BTreeMap<u8, u32>> = HashMap::new();
         for elem in &renderables {
+            *definition_counts.entry(elem.definition_id).or_insert(0) += 1;
+            *layer_counts.entry(elem.layer).or_insert(0) += 1;
+            *group_counts.entry(elem.group).or_insert(0) += 1;
             *cell_altitudes
                 .entry((elem.cell_x, elem.cell_y))
                 .or_default()
                 .entry(elem.altitude_order)
                 .or_insert(0) += 1;
         }
+        let used_definitions: Vec<i32> = definition_counts.keys().copied().collect();
+        let available_layers: Vec<u8> = layer_counts.keys().copied().collect();
+        let available_groups: Vec<i32> = group_counts.keys().copied().collect();
 
         (
             Self {
@@ -322,6 +353,9 @@ impl MapRenderer {
                 used_definitions,
                 available_layers,
                 available_groups,
+                definition_counts,
+                layer_counts,
+                group_counts,
                 active_camera_group: 0,
                 cell_altitudes,
                 light_map,
@@ -402,6 +436,9 @@ impl MapRenderer {
             used_definitions: Vec::new(),
             available_layers: Vec::new(),
             available_groups: Vec::new(),
+            definition_counts: BTreeMap::new(),
+            layer_counts: BTreeMap::new(),
+            group_counts: BTreeMap::new(),
             active_camera_group: 0,
             cell_altitudes: HashMap::new(),
             light_map: LightMap::default(),
@@ -689,21 +726,51 @@ impl MapRenderer {
             .find(|r| r.uid == uid)
     }
 
+    /// Registers an element's definition, layer and group in the editor catalogs.
+    fn register_catalog_entry(&mut self, elem: &Renderable) {
+        increment_catalog_key(
+            &mut self.definition_counts,
+            &mut self.used_definitions,
+            elem.definition_id,
+        );
+        increment_catalog_key(
+            &mut self.layer_counts,
+            &mut self.available_layers,
+            elem.layer,
+        );
+        increment_catalog_key(
+            &mut self.group_counts,
+            &mut self.available_groups,
+            elem.group,
+        );
+    }
+
+    /// Drops an element's reference from the editor catalogs.
+    fn unregister_catalog_entry(&mut self, elem: &Renderable) {
+        decrement_catalog_key(
+            &mut self.definition_counts,
+            &mut self.used_definitions,
+            elem.definition_id,
+        );
+        decrement_catalog_key(
+            &mut self.layer_counts,
+            &mut self.available_layers,
+            elem.layer,
+        );
+        decrement_catalog_key(
+            &mut self.group_counts,
+            &mut self.available_groups,
+            elem.group,
+        );
+    }
+
     pub fn insert_element(&mut self, mut elem: Renderable) {
         elem.id = None;
         let env = elem.envelope();
         let cell = (elem.cell_x, elem.cell_y);
         let altitude_order = elem.altitude_order;
         self.uid_envelopes.insert(elem.uid, env);
-        if let Err(idx) = self.used_definitions.binary_search(&elem.definition_id) {
-            self.used_definitions.insert(idx, elem.definition_id);
-        }
-        if let Err(idx) = self.available_layers.binary_search(&elem.layer) {
-            self.available_layers.insert(idx, elem.layer);
-        }
-        if let Err(idx) = self.available_groups.binary_search(&elem.group) {
-            self.available_groups.insert(idx, elem.group);
-        }
+        self.register_catalog_entry(&elem);
         self.rtree.insert(elem);
         self.register_altitude(cell, altitude_order);
     }
@@ -717,7 +784,7 @@ impl MapRenderer {
             .clone();
         let removed = self.rtree.remove(&target)?;
         self.unregister_altitude((removed.cell_x, removed.cell_y), removed.altitude_order);
-        self.prune_unused_catalog_entries(&removed);
+        self.unregister_catalog_entry(&removed);
         if removed.id == self.dragged_entity {
             self.dragged_entity = None;
         }
@@ -755,42 +822,13 @@ impl MapRenderer {
         let cell = (elem.cell_x, elem.cell_y);
         let altitude_order = elem.altitude_order;
         self.uid_envelopes.insert(elem.uid, new_env);
-        if let Err(idx) = self.available_layers.binary_search(&elem.layer) {
-            self.available_layers.insert(idx, elem.layer);
-        }
-        if let Err(idx) = self.available_groups.binary_search(&elem.group) {
-            self.available_groups.insert(idx, elem.group);
-        }
+        // Register before unregistering so keys shared by old and new keep a
+        // positive count and are never removed from the sorted catalog vectors.
+        self.register_catalog_entry(&elem);
+        self.unregister_catalog_entry(&old);
         self.rtree.insert(elem);
         self.register_altitude(cell, altitude_order);
-        self.prune_unused_catalog_entries(&old);
         Some(old)
-    }
-
-    /// Drops a definition, layer or group from the editor's catalogs once no
-    /// element references it anymore.
-    fn prune_unused_catalog_entries(&mut self, removed: &Renderable) {
-        let definition_id = removed.definition_id;
-        let layer = removed.layer;
-        let group = removed.group;
-        if !self
-            .rtree
-            .iter()
-            .any(|elem| elem.definition_id == definition_id)
-            && let Ok(index) = self.used_definitions.binary_search(&definition_id)
-        {
-            self.used_definitions.remove(index);
-        }
-        if !self.rtree.iter().any(|elem| elem.layer == layer)
-            && let Ok(index) = self.available_layers.binary_search(&layer)
-        {
-            self.available_layers.remove(index);
-        }
-        if !self.rtree.iter().any(|elem| elem.group == group)
-            && let Ok(index) = self.available_groups.binary_search(&group)
-        {
-            self.available_groups.remove(index);
-        }
     }
 
     pub fn pick_at_world(
@@ -2433,6 +2471,35 @@ mod tests {
 
         assert_eq!(renderer.available_layers(), [1]);
         assert_eq!(renderer.available_groups(), [3]);
+    }
+
+    #[test]
+    fn changing_definition_id_updates_used_definitions() {
+        let mut renderer = test_renderer(Vec::new());
+        renderer.insert_element(test_renderable(1, 5.0, 0));
+        assert_eq!(renderer.used_definitions(), [1]);
+
+        let mut updated = renderer.get_element(1).unwrap().clone();
+        updated.definition_id = 2;
+        renderer.update_element(updated);
+        assert_eq!(renderer.used_definitions(), [2]);
+    }
+
+    #[test]
+    fn shared_catalog_entries_remain_until_the_last_reference_is_removed() {
+        let mut renderer = test_renderer(Vec::new());
+        renderer.insert_element(test_renderable(1, 5.0, 0));
+        renderer.insert_element(test_renderable(2, 6.0, 1));
+
+        renderer.remove_element(1);
+        assert_eq!(renderer.used_definitions(), [1]);
+        assert_eq!(renderer.available_layers(), [0]);
+        assert_eq!(renderer.available_groups(), [0]);
+
+        renderer.remove_element(2);
+        assert!(renderer.used_definitions().is_empty());
+        assert!(renderer.available_layers().is_empty());
+        assert!(renderer.available_groups().is_empty());
     }
 
     #[test]
