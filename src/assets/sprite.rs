@@ -357,7 +357,11 @@ impl<'a, C: Endianess> TryRead<'a, C> for MapSpriteLibrary {
         let offset = &mut 0;
 
         let count: u32 = bytes.read(offset, ctx)?;
-        let mut elements = HashMap::with_capacity(count as usize);
+        // Each definition is at least 27 bytes; cap preallocation so a corrupt
+        // count cannot request gigabytes before the first read fails.
+        const MIN_DEFINITION_BYTES: usize = 27;
+        let max_possible = bytes.len().saturating_sub(*offset) / MIN_DEFINITION_BYTES;
+        let mut elements = HashMap::with_capacity((count as usize).min(max_possible));
         for _ in 0..count {
             let element: MapSpriteDefinition = bytes.read(offset, ctx)?;
             elements.insert(element.id, element);
@@ -500,6 +504,12 @@ mod tests {
         // The count promises one definition but the payload is cut short.
         let mut bytes = 1u32.to_le_bytes().to_vec();
         bytes.extend_from_slice(&static_definition(42, 0)[..10]);
+        assert!(MapSpriteLibrary::try_read(&bytes, LittleEndian).is_err());
+    }
+
+    #[test]
+    fn sprite_library_rejects_huge_count_without_oom() {
+        let bytes = u32::MAX.to_le_bytes();
         assert!(MapSpriteLibrary::try_read(&bytes, LittleEndian).is_err());
     }
 

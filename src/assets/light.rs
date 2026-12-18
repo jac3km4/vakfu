@@ -260,7 +260,10 @@ impl<'a> TryRead<'a, LittleEndian> for LightCell {
         let y = bytes.read::<i16>(offset, ctx)?;
 
         let defcount = bytes.read::<u16>(offset, ctx)?;
-        let mut layer: Vec<Arc<LightDef>> = Vec::with_capacity(defcount as usize);
+        // Each definition takes 13 bytes; cap preallocation for untrusted counts.
+        const MIN_DEF_BYTES: usize = 13;
+        let max_defs = bytes.len().saturating_sub(*offset) / MIN_DEF_BYTES;
+        let mut layer: Vec<Arc<LightDef>> = Vec::with_capacity((defcount as usize).min(max_defs));
 
         for _ in 0..defcount {
             let outdoor = bytes.read::<u8>(offset, ctx)? != 0;
@@ -293,6 +296,11 @@ impl<'a> TryRead<'a, LittleEndian> for LightCell {
 
         let _layer_count = bytes.read::<i16>(offset, ctx)?;
         let lcount = bytes.read::<i16>(offset, ctx)?;
+        if lcount < 0 {
+            return Err(byte::Error::BadInput {
+                err: "negative light layer count",
+            });
+        }
 
         let mut layer_colors = HashMap::new();
         let default_layer = Arc::new(LightDef::DEFAULT);
@@ -411,6 +419,26 @@ mod tests {
         assert_eq!(def.lights, [0.5, -0.5, -0.5]);
         assert!(def.has_shadows);
         assert!(def.has_night_light);
+    }
+
+    #[test]
+    fn light_cell_rejects_negative_layer_count_and_huge_defcount() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&0i16.to_le_bytes());
+        bytes.extend_from_slice(&0i16.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes()); // defcount
+        bytes.extend_from_slice(&0i16.to_le_bytes()); // layer count (unused)
+        bytes.extend_from_slice(&(-1i16).to_le_bytes()); // lcount
+        assert!(matches!(
+            LightCell::try_read(&bytes, LittleEndian),
+            Err(byte::Error::BadInput { .. })
+        ));
+
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&0i16.to_le_bytes());
+        bytes.extend_from_slice(&0i16.to_le_bytes());
+        bytes.extend_from_slice(&u16::MAX.to_le_bytes());
+        assert!(LightCell::try_read(&bytes, LittleEndian).is_err());
     }
 
     #[test]

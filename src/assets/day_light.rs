@@ -138,6 +138,9 @@ impl DayLightTable {
     /// Mirrors `SunLightModifier.setDayTime`: the two `<hour>` entries around the
     /// percentage are interpolated, wrapping across the end of the season.
     pub fn sun_color(&self, season: u8, day_percentage: f32) -> [f32; 3] {
+        if !day_percentage.is_finite() {
+            return DEFAULT_COLOR;
+        }
         let Some(definition) = self.seasons.iter().find(|entry| entry.id == season) else {
             return DEFAULT_COLOR;
         };
@@ -191,7 +194,9 @@ fn parse_hour(rest: &str) -> Result<Hour, DayLightError> {
             .ok_or_else(|| DayLightError::Parse(format!("<hour> is missing '{name}'")))?;
         raw.trim()
             .parse::<f32>()
-            .map_err(|_| DayLightError::Parse(format!("invalid '{name}' value '{raw}'")))
+            .ok()
+            .filter(|value| value.is_finite())
+            .ok_or_else(|| DayLightError::Parse(format!("invalid '{name}' value '{raw}'")))
     };
 
     Ok(Hour {
@@ -221,15 +226,24 @@ fn tags(xml: &str) -> Vec<Tag<'_>> {
         let start = cursor + offset;
         let rest = &xml[start..];
 
-        if let Some(end) = rest.strip_prefix("<!--").and_then(|r| r.find("-->")) {
+        if let Some(after) = rest.strip_prefix("<!--") {
+            let Some(end) = after.find("-->") else {
+                break;
+            };
             cursor = start + "<!--".len() + end + "-->".len();
             continue;
         }
-        if let Some(end) = rest.strip_prefix("<?").and_then(|r| r.find("?>")) {
+        if let Some(after) = rest.strip_prefix("<?") {
+            let Some(end) = after.find("?>") else {
+                break;
+            };
             cursor = start + "<?".len() + end + "?>".len();
             continue;
         }
-        if let Some(end) = rest.strip_prefix("<!").and_then(|r| r.find('>')) {
+        if let Some(after) = rest.strip_prefix("<!") {
+            let Some(end) = after.find('>') else {
+                break;
+            };
             cursor = start + "<!".len() + end + 1;
             continue;
         }
@@ -370,6 +384,33 @@ mod tests {
         assert!(DayLightTable::parse("<root></root>").is_err());
         assert!(DayLightTable::parse("<season id=\"0\"><hour red=\"1\"/></season>").is_err());
         assert!(DayLightTable::parse("<season id=\"zero\"></season>").is_err());
+        assert!(
+            DayLightTable::parse(
+                "<season id=\"0\"><hour dayPercentage=\"NaN\" red=\"0\" green=\"0\" blue=\"0\"/></season>"
+            )
+            .is_err()
+        );
+        assert!(
+            DayLightTable::parse(
+                "<season id=\"0\"><hour dayPercentage=\"0\" red=\"inf\" green=\"0\" blue=\"0\"/></season>"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn non_finite_day_percentage_falls_back_to_default_color() {
+        let table = DayLightTable::parse(DAY_LIGHT).unwrap();
+        assert_eq!(table.sun_color(0, f32::NAN), [1.0, 1.0, 1.0]);
+        assert_eq!(table.sun_color(0, f32::INFINITY), [1.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn unclosed_comments_and_instructions_do_not_expose_tags() {
+        assert!(tags("<!-- note > <season id=\"0\">").is_empty());
+        assert!(tags("<?pi > <season id=\"0\">").is_empty());
+        assert!(DayLightTable::parse("<!-- note > <season id=\"0\"></season>").is_err());
+        assert!(DayLightTable::parse("<?pi > <season id=\"0\"></season>").is_err());
     }
 
     #[test]
