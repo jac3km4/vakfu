@@ -464,18 +464,30 @@ impl MapRenderer {
 
     /// Returns a Z strictly in front of `min_z`, tucked cleanly below any
     /// element already above `min_z`.
+    ///
+    /// When the gap has collapsed and Z values are re-normalized, `above_uid`
+    /// re-anchors the placement to that element's new Z.
     pub fn place_above(
         &mut self,
         min_z: f32,
+        above_uid: Option<u64>,
         envelope: AABB<(f32, f32)>,
         ignore_uid: Option<u64>,
     ) -> f32 {
-        if let Some(z) = self.try_place_above(min_z, envelope, ignore_uid) {
+        let effective_min_z = above_uid
+            .and_then(|uid| self.get_element(uid))
+            .map_or(min_z, |elem| elem.position.z);
+        if let Some(z) = self.try_place_above(effective_min_z, envelope, ignore_uid) {
             return z;
         }
         self.normalize_z();
-        self.try_place_above(min_z, envelope, ignore_uid)
-            .unwrap_or(min_z + Z_STEP)
+        let effective_min_z = above_uid
+            .and_then(|uid| self.get_element(uid))
+            .map_or(effective_min_z.clamp(Z_MIN, Z_MAX - Z_STEP), |elem| {
+                elem.position.z
+            });
+        self.try_place_above(effective_min_z, envelope, ignore_uid)
+            .unwrap_or((effective_min_z + Z_STEP).min(Z_MAX))
     }
 
     fn try_place_above(
@@ -489,7 +501,7 @@ impl MapRenderer {
             if Some(other.uid) == ignore_uid {
                 continue;
             }
-            if other.position.z > min_z + 1e-5 {
+            if other.position.z > min_z {
                 next_above = Some(next_above.map_or(other.position.z, |v| v.min(other.position.z)));
             }
         }
@@ -2433,15 +2445,88 @@ mod tests {
         let mut renderer = test_renderer(vec![elem1, elem2]);
 
         // Placing above z=10.0 should land between 10.0 and 20.0 (15.0)
-        let z_between = renderer.place_above(10.0, envelope, None);
+        let z_between = renderer.place_above(10.0, None, envelope, None);
         assert!(z_between > 10.0 && z_between < 20.0);
 
         // Placing above z=20.0 (highest) should land above 20.0
-        let z_top = renderer.place_above(20.0, envelope, None);
+        let z_top = renderer.place_above(20.0, None, envelope, None);
         assert!(z_top > 20.0);
 
         // frontmost_z_for should be strictly greater than max existing (20.0)
         assert!(renderer.frontmost_z_for(envelope, None) > 20.0);
+    }
+
+    #[test]
+    fn place_above_renormalizes_and_reanchors_at_z_max() {
+        let envelope = AABB::from_point((0.0, 0.0));
+        let mut renderer = test_renderer(vec![
+            test_renderable(1, Z_MAX, 0),
+            test_renderable(2, 10.0, 1),
+        ]);
+
+        let placed = renderer.place_above(Z_MAX, Some(1), envelope, None);
+        let anchor_z = renderer.get_element(1).unwrap().position.z;
+        assert!(
+            placed > anchor_z,
+            "placed {placed} is not above renormalized anchor {anchor_z}"
+        );
+        assert!((Z_MIN..=Z_MAX).contains(&placed));
+    }
+
+    #[test]
+    fn place_above_reanchors_after_normalization_moves_the_anchor() {
+        let envelope = AABB::from_point((0.0, 0.0));
+        let mut renderer = test_renderer(vec![
+            test_renderable(1, 499.0, 0),
+            test_renderable(2, 500.0, 1),
+        ]);
+        renderer.normalize_z();
+        let anchor_z = renderer.get_element(1).unwrap().position.z;
+        let upper_z = renderer.get_element(2).unwrap().position.z;
+        assert!(anchor_z < upper_z && upper_z < 499.0);
+
+        let placed = renderer.place_above(499.0, Some(1), envelope, None);
+        assert!(
+            placed > anchor_z && placed < upper_z,
+            "placed {placed} should sit between anchor {anchor_z} and upper {upper_z}"
+        );
+    }
+
+    #[test]
+    fn place_above_renormalizes_on_collapsed_gap_at_low_z() {
+        let envelope = AABB::from_point((0.0, 0.0));
+        let upper = f32::from_bits(10.0_f32.to_bits() + 1);
+        let mut renderer = test_renderer(vec![
+            test_renderable(1, 10.0, 0),
+            test_renderable(2, upper, 1),
+        ]);
+
+        let placed = renderer.place_above(10.0, Some(1), envelope, None);
+        let anchor_z = renderer.get_element(1).unwrap().position.z;
+        let upper_z = renderer.get_element(2).unwrap().position.z;
+        assert!(
+            placed > anchor_z && placed < upper_z,
+            "placed {placed} should sit between anchor {anchor_z} and upper {upper_z}"
+        );
+        assert!((Z_MIN..=Z_MAX).contains(&placed));
+    }
+
+    #[test]
+    fn place_above_renormalizes_on_collapsed_gap() {
+        let envelope = AABB::from_point((0.0, 0.0));
+        // Two Z values one ULP apart make the midpoint collapse to `min_z`.
+        let upper = f32::from_bits(400.0_f32.to_bits() + 1);
+        let mut renderer = test_renderer(vec![
+            test_renderable(1, 400.0, 0),
+            test_renderable(2, upper, 1),
+        ]);
+
+        let placed = renderer.place_above(400.0, Some(1), envelope, None);
+        let anchor_z = renderer.get_element(1).unwrap().position.z;
+        let upper_z = renderer.get_element(2).unwrap().position.z;
+        assert!(placed > anchor_z);
+        assert!(placed < upper_z);
+        assert!((Z_MIN..=Z_MAX).contains(&placed));
     }
 
     #[test]

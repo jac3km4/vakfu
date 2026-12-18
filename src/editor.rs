@@ -1243,17 +1243,19 @@ impl PlacementContext<'_> {
             .max(self.renderer.next_altitude_order_at(cell_x, cell_y));
 
         let (cx, cy) = iso_to_screen(cell_x, cell_y, i32::from(eff_z));
-        let mut surface_z_order: Option<f32> = self
+        let mut surface_anchor: Option<u64> = self
             .renderer
             .pick_at_world(cx, cy, self.settings, self.images, self.elapsed)
-            .map(|p| p.position.z);
+            .map(|p| p.uid);
         if let Some(wp) = world_pos
             && let Some(picked) =
                 self.renderer
                     .pick_at_world(wp.x, wp.y, self.settings, self.images, self.elapsed)
+            && surface_anchor
+                .and_then(|uid| self.renderer.get_element(uid))
+                .is_none_or(|anchor| picked.position.z > anchor.position.z)
         {
-            surface_z_order =
-                Some(surface_z_order.map_or(picked.position.z, |z| z.max(picked.position.z)));
+            surface_anchor = Some(picked.uid);
         }
 
         let [r, g, b, a] = self.editor.brush.color;
@@ -1269,12 +1271,16 @@ impl PlacementContext<'_> {
             color: LinearRgba::new(r, g, b, a),
             lighting: &self.settings.lighting,
         });
-        if let Some(min_front_z) = surface_z_order
+        if let Some(anchor_uid) = surface_anchor
+            && let Some(min_front_z) = self
+                .renderer
+                .get_element(anchor_uid)
+                .map(|anchor| anchor.position.z)
             && elem.position.z <= min_front_z
         {
-            elem.position.z = self
-                .renderer
-                .place_above(min_front_z, elem.envelope(), None);
+            elem.position.z =
+                self.renderer
+                    .place_above(min_front_z, Some(anchor_uid), elem.envelope(), None);
         }
         self.editor.selected_uid = Some(elem.uid);
         self.renderer.insert_element(elem.clone());
