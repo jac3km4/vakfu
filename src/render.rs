@@ -993,12 +993,40 @@ pub struct Renderable {
 }
 
 impl PartialEq for Renderable {
+    /// Compares identity only, so `rstar::RTree::remove` matches by `uid`.
+    ///
+    /// Use [`Self::same_state`] to detect actual edits to an element.
     fn eq(&self, other: &Self) -> bool {
         self.uid == other.uid
     }
 }
 
 impl Renderable {
+    /// Compares every persisted property, unlike [`PartialEq`] which checks
+    /// only the identity used by the spatial index.
+    pub fn same_state(&self, other: &Self) -> bool {
+        self.uid == other.uid
+            && self.definition_id == other.definition_id
+            && self.position == other.position
+            && self.origin == other.origin
+            && self.cell_x == other.cell_x
+            && self.cell_y == other.cell_y
+            && self.cell_z == other.cell_z
+            && self.height == other.height
+            && self.altitude_order == other.altitude_order
+            && self.before_mobile == other.before_mobile
+            && self.hashcode == other.hashcode
+            && self.texture_size == other.texture_size
+            && self.render_size == other.render_size
+            && self.color == other.color
+            && self.light == other.light
+            && self.texture_id == other.texture_id
+            && self.flip_x == other.flip_x
+            && self.group == other.group
+            && self.layer == other.layer
+            && self.visibility_mask == other.visibility_mask
+    }
+
     /// Recomputes world-space `position` and `hashcode` from `cell_x`, `cell_y`, `cell_z`, `height`, `altitude_order`.
     pub fn recompute_position(&mut self, renderer: &mut MapRenderer) {
         let (x, y) = sprite_screen_position(
@@ -1997,6 +2025,22 @@ mod tests {
         // candidates must be resolved at their own `cell_z`.
         assert_ne!(screen_to_iso(x, y, 0), (5, 5));
         assert_eq!(camera_group(&renderer.rtree, Vec2::new(x, y)), 2000);
+    }
+
+    #[test]
+    fn same_state_ignores_derived_color_tint() {
+        let mut elem = test_renderable(1, 5.0, 0);
+        let before = elem.clone();
+        elem.retint(&LightingState {
+            sun_color: [0.5, 1.0, 0.25],
+            ..LightingState::default()
+        });
+        assert_ne!(elem.color_tinted, before.color_tinted);
+        assert!(elem.same_state(&before));
+
+        let mut moved = elem.clone();
+        moved.cell_x = 1;
+        assert!(!elem.same_state(&moved));
     }
 
     #[test]

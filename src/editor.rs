@@ -246,6 +246,31 @@ impl EditorState {
         }
     }
 
+    /// Selects `uid`, discarding any in-progress inspector edit for the old
+    /// selection.
+    pub fn set_selected(&mut self, uid: Option<u64>) {
+        if self.selected_uid != uid {
+            self.selected_uid = uid;
+            self.inspector_before = None;
+        }
+    }
+
+    /// Records a finished inspector edit session as one undoable replacement.
+    pub fn finish_inspector_edit(&mut self, renderer: &MapRenderer) {
+        let Some(before) = self.inspector_before.take() else {
+            return;
+        };
+        if self.selected_uid != Some(before.uid) {
+            return;
+        }
+        let Some(after) = renderer.get_element(before.uid).cloned() else {
+            return;
+        };
+        if !after.same_state(&before) {
+            self.history.push(EditAction::Replace { before, after });
+        }
+    }
+
     fn get_or_register_texture(
         &mut self,
         def: &MapSpriteDefinition,
@@ -296,10 +321,9 @@ pub fn editor_ui_system(params: EditorUiParams<'_, '_>) -> Result {
     } = params;
     if editor.last_map_id != Some(catalog.current_map_id) {
         editor.last_map_id = Some(catalog.current_map_id);
-        editor.selected_uid = None;
+        editor.set_selected(None);
         editor.drag_state = None;
         editor.history.clear();
-        editor.inspector_before = None;
         // Image handles now live in the new renderer's cache; drop the egui
         // ids so switching through maps does not accumulate textures.
         editor.egui_textures.clear();
@@ -770,12 +794,8 @@ pub fn editor_ui_system(params: EditorUiParams<'_, '_>) -> Result {
                 // Close any previous session before opening a new one, so that
                 // moving focus between fields records the finished edit and
                 // baselines the field that just gained focus.
-                if edit_finished
-                    && let Some(before) = editor.inspector_before.take()
-                    && let Some(after) = renderer.get_element(before.uid).cloned()
-                    && after != before
-                {
-                    editor.history.push(EditAction::Replace { before, after });
+                if edit_finished {
+                    editor.finish_inspector_edit(&renderer);
                 }
                 if edit_started {
                     editor.inspector_before = Some(elem.clone());
@@ -873,10 +893,12 @@ pub fn editor_ui_system(params: EditorUiParams<'_, '_>) -> Result {
     ));
 
     if undo_clicked {
-        editor.selected_uid = editor.history.undo(&mut renderer);
+        let selected = editor.history.undo(&mut renderer);
+        editor.set_selected(selected);
     }
     if redo_clicked {
-        editor.selected_uid = editor.history.redo(&mut renderer);
+        let selected = editor.history.redo(&mut renderer);
+        editor.set_selected(selected);
     }
     if reset_cam_clicked {
         let center = renderer.center();
@@ -903,7 +925,7 @@ pub fn editor_ui_system(params: EditorUiParams<'_, '_>) -> Result {
         if let Some(removed) = renderer.remove_element(uid) {
             editor.history.push(EditAction::Remove(removed));
         }
-        editor.selected_uid = None;
+        editor.set_selected(None);
     }
 
     settings.set_if_neq(edited_settings);
@@ -983,13 +1005,15 @@ pub fn editor_input_system(params: EditorInputParams<'_, '_>) {
 
     if !wants_keyboard {
         if ctrl && keys.just_pressed(KeyCode::KeyZ) {
-            if shift {
-                editor.selected_uid = editor.history.redo(&mut renderer);
+            let selected = if shift {
+                editor.history.redo(&mut renderer)
             } else {
-                editor.selected_uid = editor.history.undo(&mut renderer);
-            }
+                editor.history.undo(&mut renderer)
+            };
+            editor.set_selected(selected);
         } else if ctrl && keys.just_pressed(KeyCode::KeyY) {
-            editor.selected_uid = editor.history.redo(&mut renderer);
+            let selected = editor.history.redo(&mut renderer);
+            editor.set_selected(selected);
         } else if ctrl
             && keys.just_pressed(KeyCode::KeyD)
             && let Some(uid) = editor.selected_uid
@@ -1035,7 +1059,7 @@ pub fn editor_input_system(params: EditorInputParams<'_, '_>) {
                 if let Some(removed) = renderer.remove_element(uid) {
                     editor.history.push(EditAction::Remove(removed));
                 }
-                editor.selected_uid = None;
+                editor.set_selected(None);
             }
         }
     }
@@ -1090,7 +1114,7 @@ pub fn editor_input_system(params: EditorInputParams<'_, '_>) {
                             .pick_at_world(world_pos.x, world_pos.y, &settings, &images, elapsed)
                             .cloned()
                         {
-                            editor.selected_uid = Some(picked.uid);
+                            editor.set_selected(Some(picked.uid));
                             renderer.dragged_entity = picked.id;
                             let hover =
                                 screen_to_iso(world_pos.x, world_pos.y, i32::from(picked.cell_z));
@@ -1101,7 +1125,7 @@ pub fn editor_input_system(params: EditorInputParams<'_, '_>) {
                                 before: picked,
                             });
                         } else {
-                            editor.selected_uid = None;
+                            editor.set_selected(None);
                         }
                     }
                     EditorTool::Place => {
@@ -1127,7 +1151,7 @@ pub fn editor_input_system(params: EditorInputParams<'_, '_>) {
                             .cloned()
                         {
                             if editor.selected_uid == Some(picked.uid) {
-                                editor.selected_uid = None;
+                                editor.set_selected(None);
                             }
                             if let Some(removed) = renderer.remove_element(picked.uid) {
                                 editor.history.push(EditAction::Remove(removed));
@@ -1208,7 +1232,7 @@ pub fn editor_input_system(params: EditorInputParams<'_, '_>) {
                 .cloned()
         {
             if editor.selected_uid == Some(picked.uid) {
-                editor.selected_uid = None;
+                editor.set_selected(None);
             }
             if let Some(removed) = renderer.remove_element(picked.uid) {
                 editor.history.push(EditAction::Remove(removed));
@@ -1282,7 +1306,7 @@ impl PlacementContext<'_> {
                 self.renderer
                     .place_above(min_front_z, Some(anchor_uid), elem.envelope(), None);
         }
-        self.editor.selected_uid = Some(elem.uid);
+        self.editor.set_selected(Some(elem.uid));
         self.renderer.insert_element(elem.clone());
         self.editor.history.push(EditAction::Place(elem));
     }
@@ -1302,7 +1326,7 @@ fn duplicate_selected(
     dup.id = None;
     dup.recompute_position(renderer);
     dup.retint(lighting);
-    editor.selected_uid = Some(dup.uid);
+    editor.set_selected(Some(dup.uid));
     renderer.insert_element(dup.clone());
     editor.history.push(EditAction::Place(dup));
 }
@@ -1658,5 +1682,51 @@ mod tests {
             renderer.get_element(with_entity.uid).unwrap().id,
             Some(spawned_entity)
         );
+    }
+
+    #[test]
+    fn inspector_edit_session_records_a_single_replacement() {
+        let mut renderer = test_renderer(vec![test_renderable(1, 5.0, 0)]);
+        let mut editor = EditorState::default();
+        editor.set_selected(Some(1));
+        editor.inspector_before = renderer.get_element(1).cloned();
+
+        let mut edited = renderer.get_element(1).unwrap().clone();
+        edited.cell_x = 5;
+        edited.recompute_position(&mut renderer);
+        renderer.update_element(edited);
+        editor.finish_inspector_edit(&renderer);
+
+        assert_eq!(editor.history.undo_len(), 1);
+        assert_eq!(editor.history.undo(&mut renderer), Some(1));
+        assert_eq!(renderer.get_element(1).unwrap().cell_x, 0);
+        assert_eq!(editor.history.redo(&mut renderer), Some(1));
+        assert_eq!(renderer.get_element(1).unwrap().cell_x, 5);
+    }
+
+    #[test]
+    fn inspector_no_op_session_records_nothing() {
+        let renderer = test_renderer(vec![test_renderable(1, 5.0, 0)]);
+        let mut editor = EditorState::default();
+        editor.set_selected(Some(1));
+        editor.inspector_before = renderer.get_element(1).cloned();
+        editor.finish_inspector_edit(&renderer);
+
+        assert_eq!(editor.history.undo_len(), 0);
+        assert_eq!(editor.history.redo_len(), 0);
+    }
+
+    #[test]
+    fn changing_selection_discards_the_pending_inspector_baseline() {
+        let renderer = test_renderer(vec![test_renderable(1, 5.0, 0), test_renderable(2, 6.0, 1)]);
+        let mut editor = EditorState::default();
+        editor.set_selected(Some(1));
+        editor.inspector_before = renderer.get_element(1).cloned();
+
+        editor.set_selected(Some(2));
+        assert!(editor.inspector_before.is_none());
+
+        editor.finish_inspector_edit(&renderer);
+        assert_eq!(editor.history.undo_len(), 0);
     }
 }
