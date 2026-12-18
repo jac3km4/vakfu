@@ -1596,12 +1596,10 @@ pub fn editor_overlay_system(
     let eff_z = i32::from(editor.effective_brush_z());
 
     // Subtle world-anchored isometric grid when dragging an element
-    if editor.show_grid && editor.drag_state.is_some() {
-        let z = if editor.brush.snap_to_surface {
-            0
-        } else {
-            i32::from(editor.brush.target_z)
-        };
+    if editor.show_grid
+        && let Some(drag) = &editor.drag_state
+    {
+        let z = i32::from(drag.before.cell_z);
         let center_cell = cameras
             .single()
             .map(|t| screen_to_iso(t.translation.x, t.translation.y, z))
