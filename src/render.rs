@@ -78,7 +78,7 @@ pub struct MapCatalog {
 #[derive(Resource, Default)]
 pub struct GroupVisibilityState(pub Option<GroupVisibility>);
 
-type MapLoadResult = anyhow::Result<(MapRenderer, Option<GroupVisibility>)>;
+type MapLoadResult = anyhow::Result<(MapRenderer, Option<GroupVisibility>, Vec<String>)>;
 type MapLoadTask = Task<MapLoadResult>;
 
 #[derive(Resource, Default)]
@@ -158,6 +158,20 @@ fn apply_light(color: LinearRgba, light: [f32; 3]) -> LinearRgba {
 
 impl MapRenderer {
     pub fn new(map: &Map, sprites: &MapSpriteLibrary, light_map: LightMap) -> Self {
+        let (renderer, warnings) = Self::new_with_warnings(map, sprites, light_map);
+        for warning in warnings {
+            warn!("{warning}");
+        }
+        renderer
+    }
+
+    /// Builds the renderer while collecting diagnostics instead of logging them.
+    fn new_with_warnings(
+        map: &Map,
+        sprites: &MapSpriteLibrary,
+        light_map: LightMap,
+    ) -> (Self, Vec<String>) {
+        let mut warnings = Vec::new();
         let mut elements = map
             .chunks()
             .iter()
@@ -187,7 +201,10 @@ impl MapRenderer {
             .enumerate()
             .filter_map(|(z_index, elem)| {
                 let Some(def) = sprites.get(elem.definition_id()) else {
-                    warn!("Unknown sprite definition {}", elem.definition_id());
+                    warnings.push(format!(
+                        "Unknown sprite definition {}",
+                        elem.definition_id()
+                    ));
                     return None;
                 };
                 // Elements without the export bit are editor-only helpers and
@@ -196,7 +213,10 @@ impl MapRenderer {
                     return None;
                 }
                 let Some(group) = elem.group() else {
-                    warn!("Missing group for element {}", elem.definition_id());
+                    warnings.push(format!(
+                        "Missing group for element {}",
+                        elem.definition_id()
+                    ));
                     return None;
                 };
                 let before_mobile = def.flags().is_before_mobile();
@@ -288,24 +308,27 @@ impl MapRenderer {
                 .or_insert(0) += 1;
         }
 
-        Self {
-            rtree: RTree::bulk_load(renderables),
-            uid_envelopes,
-            next_uid,
-            visible: HashSet::new(),
-            spare_visible: HashSet::new(),
-            pending_despawns: Vec::new(),
-            dragged_entity: None,
-            sprite_assets: HashMap::new(),
-            center,
-            used_definitions,
-            available_layers,
-            available_groups,
-            active_camera_group: 0,
-            cell_altitudes,
-            light_map,
-            masks: TgamMaskLibrary::default(),
-        }
+        (
+            Self {
+                rtree: RTree::bulk_load(renderables),
+                uid_envelopes,
+                next_uid,
+                visible: HashSet::new(),
+                spare_visible: HashSet::new(),
+                pending_despawns: Vec::new(),
+                dragged_entity: None,
+                sprite_assets: HashMap::new(),
+                center,
+                used_definitions,
+                available_layers,
+                available_groups,
+                active_camera_group: 0,
+                cell_altitudes,
+                light_map,
+                masks: TgamMaskLibrary::default(),
+            },
+            warnings,
+        )
     }
 
     pub fn center(&self) -> Vec2 {
@@ -996,7 +1019,7 @@ pub fn load_renderer(
     map_id: i32,
     sprites: &MapSpriteLibrary,
     masks: &TgamMaskLibrary,
-) -> anyhow::Result<(MapRenderer, Option<GroupVisibility>)> {
+) -> anyhow::Result<(MapRenderer, Option<GroupVisibility>, Vec<String>)> {
     let map_path = maps_path.join("gfx").join(format!("{map_id}.jar"));
     let light_path = maps_path.join("light").join(format!("{map_id}.jar"));
 
@@ -1005,15 +1028,16 @@ pub fn load_renderer(
     })?;
     let map = Map::load_archive(&mut map_archive)
         .map_err(|err| anyhow::anyhow!("failed to load map from {}: {err}", map_path.display()))?;
+    let mut warnings = Vec::new();
     // The visibility table lives in the same jar as the chunks; read it while
     // the central directory is already open instead of reopening the archive.
     let group_visibility = match GroupVisibility::load_from_archive(&mut map_archive) {
         Ok(visibility) => visibility,
         Err(err) => {
-            warn!(
+            warnings.push(format!(
                 "could not load group visibility from {}: {err}",
                 map_path.display()
-            );
+            ));
             None
         }
     };
@@ -1035,9 +1059,10 @@ pub fn load_renderer(
         LightMap::default()
     };
 
-    let mut renderer = MapRenderer::new(&map, sprites, light_map);
+    let (mut renderer, render_warnings) = MapRenderer::new_with_warnings(&map, sprites, light_map);
+    warnings.extend(render_warnings);
     renderer.masks = TgamMaskLibrary::clone(masks);
-    Ok((renderer, group_visibility))
+    Ok((renderer, group_visibility, warnings))
 }
 
 #[derive(SystemParam)]
@@ -1083,7 +1108,10 @@ pub fn load_map_system(params: LoadMapParams<'_, '_>) {
         let map_id = *map_id;
         pending_load.task = None;
         match result {
-            Ok((new_renderer, group_visibility)) => {
+            Ok((new_renderer, group_visibility, warnings)) => {
+                for warning in warnings {
+                    warn!("{warning}");
+                }
                 render_state.despawn_all(&mut commands);
                 let center = new_renderer.center();
                 camera_controller.current_position = Vec3::new(center.x, center.y, 0.0);

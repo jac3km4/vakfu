@@ -3,7 +3,7 @@ use std::io::{Read, Seek};
 use byte::ctx::{Endianess, LittleEndian};
 use byte::{BytesExt, TryRead};
 
-use super::{AssetError, is_chunk_entry_name};
+use super::{AssetError, for_each_chunk_entry};
 use crate::util::{WithSize, WithSizePrefix};
 
 const CELL_WIDTH: i32 = 86;
@@ -32,18 +32,11 @@ impl Map {
         archive: &mut zip::ZipArchive<R>,
     ) -> Result<Map, AssetError> {
         let mut chunks = Vec::with_capacity(archive.len());
-
-        for i in 0..archive.len() {
-            let mut file = archive.by_index(i)?;
-            let name = file.name()?;
-            if is_chunk_entry_name(&name) {
-                let mut buffer = Vec::with_capacity(file.size() as usize);
-                file.read_to_end(&mut buffer)?;
-
-                let (chunk, _) = MapChunk::try_read(&buffer, LittleEndian)?;
-                chunks.push(chunk);
-            }
-        }
+        for_each_chunk_entry(archive, |bytes| {
+            let (chunk, _) = MapChunk::try_read(bytes, LittleEndian)?;
+            chunks.push(chunk);
+            Ok(())
+        })?;
         Ok(Map { chunks })
     }
 

@@ -37,6 +37,40 @@ pub(crate) fn is_chunk_entry_name(name: &str) -> bool {
     name.trim_matches(|c: char| c.is_numeric() || c == '-') == "_"
 }
 
+/// Upper bound on capacity reserved up front from a zip header's claimed size.
+const MAX_ENTRY_PREALLOC: usize = 8 * 1024 * 1024;
+
+/// Caps header-driven preallocation; `read_to_end` grows larger entries as needed.
+fn entry_prealloc(size: u64) -> usize {
+    usize::try_from(size)
+        .unwrap_or(usize::MAX)
+        .min(MAX_ENTRY_PREALLOC)
+}
+
+/// Calls `f` with the bytes of every chunk entry in `archive`.
+///
+/// A single buffer is reused across entries to avoid a fresh allocation per
+/// chunk.
+pub(crate) fn for_each_chunk_entry<R: Read + Seek>(
+    archive: &mut zip::ZipArchive<R>,
+    mut f: impl FnMut(&[u8]) -> Result<(), AssetError>,
+) -> Result<(), AssetError> {
+    let mut buffer = Vec::new();
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i)?;
+        let name = entry.name()?;
+        if !is_chunk_entry_name(&name) {
+            continue;
+        }
+        let capacity = entry_prealloc(entry.size());
+        buffer.clear();
+        buffer.reserve(capacity);
+        entry.read_to_end(&mut buffer)?;
+        f(&buffer)?;
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, bevy::reflect::TypePath)]
 pub struct TgamLoader {
     masks: TgamMaskLibrary,
@@ -198,24 +232,20 @@ pub(crate) fn read_archive_entry<R: Read + Seek>(
         Err(zip::result::ZipError::FileNotFound) => return Ok(None),
         Err(err) => return Err(err.into()),
     };
-    let mut bytes = Vec::with_capacity(usize::try_from(entry.size()).unwrap_or(0));
+    let mut bytes = Vec::with_capacity(entry_prealloc(entry.size()));
     entry.read_to_end(&mut bytes)?;
     Ok(Some(bytes))
 }
 
 /// Opens the archive for a read, formatting I/O failures with the archive path.
 fn open_archive_reader(path: &Path) -> Result<zip::ZipArchive<BufReader<File>>, AssetReaderError> {
-    let io_error = |err: std::io::Error, verb: &str| {
-        AssetReaderError::Io(
-            std::io::Error::new(
-                err.kind(),
-                format!("failed to {verb} archive '{}': {err}", path.display()),
-            )
-            .into(),
-        )
-    };
-    let file = File::open(path).map_err(|err| io_error(err, "open"))?;
-    zip::ZipArchive::new(BufReader::new(file)).map_err(|err| io_error(err.into(), "read"))
+    open_archive(path).map_err(|err| {
+        let kind = match &err {
+            AssetError::Io(io) | AssetError::Zip(zip::result::ZipError::Io(io)) => io.kind(),
+            _ => std::io::ErrorKind::Other,
+        };
+        AssetReaderError::Io(std::io::Error::new(kind, err).into())
+    })
 }
 
 fn lock_poisoned<T>(_: T) -> AssetReaderError {
@@ -234,7 +264,7 @@ fn read_entry(
         zip::result::ZipError::Io(error) => AssetReaderError::Io(error.into()),
         _ => AssetReaderError::Io(std::io::Error::other(err).into()),
     })?;
-    let mut bytes = Vec::with_capacity(usize::try_from(entry.size()).unwrap_or(0));
+    let mut bytes = Vec::with_capacity(entry_prealloc(entry.size()));
     entry.read_to_end(&mut bytes)?;
     Ok(Box::new(VecReader::new(bytes)))
 }
@@ -329,6 +359,40 @@ mod tests {
     }
 
     #[test]
+    fn entry_prealloc_caps_claimed_entry_sizes() {
+        assert_eq!(entry_prealloc(0), 0);
+        assert_eq!(entry_prealloc(123), 123);
+        assert_eq!(entry_prealloc(u64::MAX), MAX_ENTRY_PREALLOC);
+    }
+
+    #[test]
+    fn for_each_chunk_entry_skips_other_entries_and_reuses_the_buffer() {
+        let archive_path = TempPath::file("chunks", "jar");
+        write_jar(
+            &archive_path,
+            &[
+                ("gfx/1.tgam", b"ignored-long-entry"),
+                ("1-2_", b"first-chunk"),
+                ("3-4_", b"secondchunk"),
+            ],
+        );
+        let mut archive = zip::ZipArchive::new(File::open(&archive_path).unwrap()).unwrap();
+        let mut visited = Vec::new();
+        let mut first_ptr = None;
+        for_each_chunk_entry(&mut archive, |bytes| {
+            if let Some(ptr) = first_ptr {
+                assert_eq!(ptr, bytes.as_ptr(), "chunk read buffer should be reused");
+            } else {
+                first_ptr = Some(bytes.as_ptr());
+            }
+            visited.push(String::from_utf8(bytes.to_vec()).unwrap());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(visited, ["first-chunk", "secondchunk"]);
+    }
+
+    #[test]
     fn reads_entries_and_reuses_pooled_archives() {
         let archive_path = TempPath::file("entries", "jar");
         write_jar(
@@ -363,6 +427,21 @@ mod tests {
             source.release(archive);
         }
         assert_eq!(source.idle.lock().unwrap().len(), MAX_IDLE_ARCHIVES);
+    }
+
+    #[test]
+    fn reopening_a_missing_archive_preserves_not_found_kind() {
+        let archive_path = TempPath::file("missing", "jar");
+        write_jar(&archive_path, &[("gfx/1.tgam", b"first")]);
+        let source = JarAssetSource::new(&archive_path).unwrap();
+        drop(archive_path);
+
+        match read_bytes(&source, "gfx/1.tgam") {
+            Err(AssetReaderError::Io(err)) => {
+                assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+            }
+            other => panic!("expected I/O NotFound, got {other:?}"),
+        }
     }
 
     #[test]

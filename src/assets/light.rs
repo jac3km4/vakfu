@@ -5,7 +5,7 @@ use byte::ctx::LittleEndian;
 use byte::{BytesExt, TryRead};
 use hashbrown::HashMap;
 
-use crate::assets::{AssetError, is_chunk_entry_name};
+use crate::assets::{AssetError, for_each_chunk_entry};
 
 /// The lower colour bound applied by `ClampShadowLitModifier`.
 const SHADOW_MIN: f32 = 0.3;
@@ -342,21 +342,14 @@ impl LightMap {
         archive: &mut zip::ZipArchive<R>,
     ) -> Result<LightMap, AssetError> {
         let mut light_maps = HashMap::new();
-
-        for i in 0..archive.len() {
-            let mut entry = archive.by_index(i)?;
-            let name = entry.name()?;
-            if is_chunk_entry_name(&name) {
-                let mut buffer = Vec::with_capacity(entry.size() as usize);
-                entry.read_to_end(&mut buffer)?;
-
-                let (cell, _) = LightCell::try_read(&buffer, LittleEndian)?;
-                let mapx = cell.cell_x.div_euclid(18);
-                let mapy = cell.cell_y.div_euclid(18);
-                let hash = chunk_key(mapx, mapy);
-                light_maps.insert(hash, cell);
-            }
-        }
+        for_each_chunk_entry(archive, |bytes| {
+            let (cell, _) = LightCell::try_read(bytes, LittleEndian)?;
+            let mapx = cell.cell_x.div_euclid(18);
+            let mapy = cell.cell_y.div_euclid(18);
+            let hash = chunk_key(mapx, mapy);
+            light_maps.insert(hash, cell);
+            Ok(())
+        })?;
         Ok(LightMap { light_maps })
     }
 

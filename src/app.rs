@@ -118,6 +118,9 @@ pub struct LoadedWorld {
     pub group_visibility: Option<GroupVisibility>,
     pub masks: TgamMaskLibrary,
     pub day_light: DayLightTable,
+    /// Diagnostics emitted while loading the initial world, before Bevy's
+    /// logger is installed. Logged once the app starts.
+    pub startup_warnings: Vec<String>,
 }
 
 impl LoadedWorld {
@@ -156,7 +159,14 @@ impl LoadedWorld {
         })?;
 
         let masks = TgamMaskLibrary::default();
-        let (renderer, group_visibility) = load_renderer(&maps_path, map_id, &sprites, &masks)?;
+        let (renderer, group_visibility, mut startup_warnings) =
+            load_renderer(&maps_path, map_id, &sprites, &masks)?;
+        if day_light.is_empty() {
+            startup_warnings.push(
+                "no dayLight.xml found in contents/data/data.jar; using the default sun colour"
+                    .into(),
+            );
+        }
         let center = renderer.center();
         let camera_controller = CameraController {
             target_position: Vec3::new(center.x, center.y, 0.0),
@@ -179,6 +189,7 @@ impl LoadedWorld {
             group_visibility,
             masks,
             day_light,
+            startup_warnings,
         })
     }
 }
@@ -206,9 +217,6 @@ fn load_day_light(maps_path: &Path) -> anyhow::Result<DayLightTable> {
 
     let table = DayLightTable::load(archive.as_mut(), loose.as_deref())
         .map_err(|err| anyhow::anyhow!("failed to load day-light definitions: {err}"))?;
-    if table.is_empty() {
-        warn!("no dayLight.xml found in contents/data/data.jar; using the default sun colour");
-    }
     Ok(table)
 }
 
@@ -225,7 +233,11 @@ pub struct VakfuCorePlugin {
     pub group_visibility: Option<GroupVisibility>,
     pub masks: TgamMaskLibrary,
     pub day_light: DayLightTable,
+    pub startup_warnings: Vec<String>,
 }
+
+#[derive(Resource, Default)]
+struct StartupWarnings(Vec<String>);
 
 impl Plugin for VakfuCorePlugin {
     fn build(&self, app: &mut App) {
@@ -252,6 +264,7 @@ impl Plugin for VakfuCorePlugin {
         .register_asset_loader(TgamLoader::new(self.masks.clone()))
         .insert_resource(self.masks.clone())
         .insert_resource(self.day_light.clone())
+        .insert_resource(StartupWarnings(self.startup_warnings.clone()))
         .add_message::<ChangeMapEvent>()
         .insert_resource(self.catalog.clone())
         .insert_resource(self.camera_controller.clone())
@@ -298,13 +311,24 @@ pub fn build_app(window_title: &str, world: LoadedWorld) -> App {
             group_visibility: world.group_visibility,
             masks: world.masks,
             day_light: world.day_light,
+            startup_warnings: world.startup_warnings,
         });
     app
 }
 
 /// Spawns the world camera and the editor overlay camera at the controller's
 /// initial position.
-fn setup(mut commands: Commands<'_, '_>, camera_controller: Res<'_, CameraController>) {
+fn setup(
+    mut commands: Commands<'_, '_>,
+    camera_controller: Res<'_, CameraController>,
+    startup_warnings: Res<'_, StartupWarnings>,
+) {
+    // `LoadedWorld::load` runs before `DefaultPlugins` installs `LogPlugin`,
+    // so replay its diagnostics now that the logger is active.
+    for warning in &startup_warnings.0 {
+        warn!("{warning}");
+    }
+    commands.remove_resource::<StartupWarnings>();
     let transform = Transform::from_translation(camera_controller.current_position);
     commands.spawn((
         Camera2d,
