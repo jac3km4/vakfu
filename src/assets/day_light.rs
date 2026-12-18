@@ -296,10 +296,9 @@ fn attribute<'a>(rest: &'a str, name: &str) -> Option<&'a str> {
 #[cfg(test)]
 mod tests {
     use std::fs::File;
-    use std::io::Write;
-    use std::path::{Path, PathBuf};
 
     use super::*;
+    use crate::test_support::{TempPath, write_jar};
 
     const DAY_LIGHT: &str = r#"
         <?xml version="1.0" encoding="utf-8"?>
@@ -373,32 +372,9 @@ mod tests {
         assert!(DayLightTable::parse("<season id=\"zero\"></season>").is_err());
     }
 
-    fn temporary_archive(name: &str) -> PathBuf {
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        std::env::temp_dir().join(format!(
-            "vakfu-daylight-{name}-{}-{unique}.jar",
-            std::process::id()
-        ))
-    }
-
-    fn write_jar(path: &Path, entries: &[(&str, &[u8])]) {
-        let file = File::create(path).unwrap();
-        let mut writer = zip::ZipWriter::new(file);
-        let options = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Stored);
-        for (name, bytes) in entries {
-            writer.start_file(*name, options).unwrap();
-            writer.write_all(bytes).unwrap();
-        }
-        writer.finish().unwrap();
-    }
-
     #[test]
     fn loads_the_embedded_copy_and_prefers_the_loose_override() {
-        let jar = temporary_archive("override");
+        let jar = TempPath::file("daylight-override", "jar");
         write_jar(&jar, &[("dayLight.xml", DAY_LIGHT.as_bytes())]);
 
         let mut archive = zip::ZipArchive::new(File::open(&jar).unwrap()).unwrap();
@@ -410,7 +386,7 @@ mod tests {
         drop(archive);
 
         // A loose file wins over the archive copy.
-        let loose = jar.with_file_name("dayLight.xml");
+        let loose = TempPath::file("daylight-loose", "xml");
         fs::write(
             &loose,
             "<season id=\"0\"><hour dayPercentage=\"0\" red=\"10\" green=\"20\" blue=\"30\"/></season>",
@@ -422,14 +398,11 @@ mod tests {
             table.sun_color(0, 0.0),
             [10.0 / 255.0, 20.0 / 255.0, 30.0 / 255.0]
         );
-
-        std::fs::remove_file(jar).unwrap();
-        std::fs::remove_file(loose).unwrap();
     }
 
     #[test]
     fn missing_entry_or_archive_is_an_empty_table() {
-        let jar = temporary_archive("missing");
+        let jar = TempPath::file("daylight-missing", "jar");
         write_jar(&jar, &[("other", b"")]);
 
         let mut archive = zip::ZipArchive::new(File::open(&jar).unwrap()).unwrap();
@@ -438,7 +411,6 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        std::fs::remove_file(jar).unwrap();
 
         // A partial install without `contents/data/data.jar` still starts.
         let archive: Option<&mut zip::ZipArchive<std::io::Cursor<Vec<u8>>>> = None;

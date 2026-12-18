@@ -306,19 +306,10 @@ pub enum AssetError {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write;
-
     use bevy::asset::io::{AssetReaderError, Reader as _};
 
     use super::*;
-
-    fn temporary_archive(name: &str) -> PathBuf {
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        std::env::temp_dir().join(format!("vakfu-{name}-{}-{unique}.jar", std::process::id()))
-    }
+    use crate::test_support::{TempPath, write_jar};
 
     fn read_bytes(source: &JarAssetSource, name: &str) -> Result<Vec<u8>, AssetReaderError> {
         bevy::tasks::block_on(async {
@@ -339,18 +330,11 @@ mod tests {
 
     #[test]
     fn reads_entries_and_reuses_pooled_archives() {
-        let archive_path = temporary_archive("entries");
-        {
-            let file = File::create_new(&archive_path).unwrap();
-            let mut writer = zip::ZipWriter::new(file);
-            let options = zip::write::SimpleFileOptions::default()
-                .compression_method(zip::CompressionMethod::Stored);
-            writer.start_file("gfx/1.tgam", options).unwrap();
-            writer.write_all(b"first").unwrap();
-            writer.start_file("gfx/2.tgam", options).unwrap();
-            writer.write_all(b"second").unwrap();
-            writer.finish().unwrap();
-        }
+        let archive_path = TempPath::file("entries", "jar");
+        write_jar(
+            &archive_path,
+            &[("gfx/1.tgam", b"first"), ("gfx/2.tgam", b"second")],
+        );
 
         let source = JarAssetSource::new(&archive_path).unwrap();
         // Read each entry twice so the second round reuses pooled handles.
@@ -362,16 +346,12 @@ mod tests {
             read_bytes(&source, "gfx/missing.tgam"),
             Err(AssetReaderError::NotFound(_))
         ));
-
-        drop(source);
-        std::fs::remove_file(archive_path).unwrap();
     }
 
     #[test]
     fn idle_archive_pool_is_bounded() {
-        let archive_path = temporary_archive("pool");
-        let file = File::create_new(&archive_path).unwrap();
-        drop(zip::ZipWriter::new(file).finish().unwrap());
+        let archive_path = TempPath::file("pool", "jar");
+        write_jar(&archive_path, &[]);
         let source = JarAssetSource::new(&archive_path).unwrap();
 
         // Simulate a burst that opens more handles than the pool should keep.
@@ -383,22 +363,16 @@ mod tests {
             source.release(archive);
         }
         assert_eq!(source.idle.lock().unwrap().len(), MAX_IDLE_ARCHIVES);
-
-        drop(source);
-        std::fs::remove_file(archive_path).unwrap();
     }
 
     #[test]
     fn jar_metadata_is_not_found() {
-        let archive_path = temporary_archive("metadata");
-        let file = File::create_new(&archive_path).unwrap();
-        drop(zip::ZipWriter::new(file).finish().unwrap());
+        let archive_path = TempPath::file("metadata", "jar");
+        write_jar(&archive_path, &[]);
         let source = JarAssetSource::new(&archive_path).unwrap();
         let path = Path::new("gfx/123.tgam");
         let metadata_error = bevy::tasks::block_on(source.read_meta(path)).err();
         let metadata_bytes = bevy::tasks::block_on(source.read_meta_bytes(path));
-        drop(source);
-        std::fs::remove_file(archive_path).unwrap();
 
         assert_eq!(
             metadata_error,

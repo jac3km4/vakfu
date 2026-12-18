@@ -355,6 +355,33 @@ impl MapRenderer {
         uid
     }
 
+    #[cfg(test)]
+    pub(crate) fn from_test_elements(elements: Vec<Renderable>) -> Self {
+        let next_uid = elements.iter().map(|elem| elem.uid + 1).max().unwrap_or(1);
+        let mut renderer = Self {
+            rtree: RTree::bulk_load(Vec::new()),
+            uid_envelopes: HashMap::new(),
+            next_uid,
+            visible: HashSet::new(),
+            spare_visible: HashSet::new(),
+            pending_despawns: Vec::new(),
+            dragged_entity: None,
+            sprite_assets: HashMap::new(),
+            center: Vec2::ZERO,
+            used_definitions: Vec::new(),
+            available_layers: Vec::new(),
+            available_groups: Vec::new(),
+            active_camera_group: 0,
+            cell_altitudes: HashMap::new(),
+            light_map: LightMap::default(),
+            masks: TgamMaskLibrary::default(),
+        };
+        for elem in elements {
+            renderer.insert_element(elem);
+        }
+        renderer
+    }
+
     /// Returns a Z that places an element with `hashcode` in the correct order
     /// relative to the elements its envelope overlaps.
     ///
@@ -1662,59 +1689,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-
-    fn test_renderable(uid: u64, z: f32, hashcode: i64) -> Renderable {
-        Renderable {
-            uid,
-            definition_id: 1,
-            position: Vec3::new(0.0, 0.0, z),
-            origin: (0, 0),
-            cell_x: 0,
-            cell_y: 0,
-            cell_z: 0,
-            height: 0,
-            altitude_order: 0,
-            before_mobile: false,
-            hashcode,
-            texture_size: UVec2::splat(10),
-            render_size: UVec2::splat(10),
-            color: LinearRgba::WHITE,
-            color_tinted: LinearRgba::WHITE,
-            light: LightDef::DEFAULT,
-            texture_id: 1,
-            flip_x: false,
-            animation: Animation::None,
-            group: 0,
-            layer: 0,
-            visibility_mask: 0,
-            group_alpha: 1.0,
-            id: None,
-        }
-    }
-
-    fn test_renderer(elements: Vec<Renderable>) -> MapRenderer {
-        MapRenderer {
-            next_uid: elements.iter().map(|elem| elem.uid + 1).max().unwrap_or(1),
-            uid_envelopes: elements
-                .iter()
-                .map(|elem| (elem.uid, elem.envelope()))
-                .collect(),
-            rtree: RTree::bulk_load(elements),
-            visible: HashSet::new(),
-            spare_visible: HashSet::new(),
-            pending_despawns: Vec::new(),
-            dragged_entity: None,
-            sprite_assets: HashMap::new(),
-            center: Vec2::ZERO,
-            used_definitions: Vec::new(),
-            available_layers: Vec::new(),
-            available_groups: Vec::new(),
-            active_camera_group: 0,
-            cell_altitudes: HashMap::new(),
-            light_map: LightMap::default(),
-            masks: TgamMaskLibrary::default(),
-        }
-    }
+    use crate::test_support::{test_renderable, test_renderer};
 
     fn pending_task(pool: &bevy::tasks::TaskPool) -> MapLoadTask {
         pool.spawn(future::pending())
@@ -2232,82 +2207,24 @@ mod tests {
         sprite_assets.insert(10, (img_handle, layout_handle));
 
         // Two overlapping sprites:
-        // elem_bottom has higher Z (10.0) but is transparent at (0, 0)
-        let elem_top_z = Renderable {
-            uid: 1,
-            definition_id: 10,
-            position: Vec3::new(0.0, 20.0, 10.0),
-            origin: (0, 0),
-            cell_x: 0,
-            cell_y: 0,
-            cell_z: 0,
-            height: 0,
-            altitude_order: 1,
-            before_mobile: false,
-            hashcode: 1,
-            texture_size: UVec2::new(2, 2),
-            render_size: UVec2::new(20, 20),
-            color: LinearRgba::WHITE,
-            color_tinted: LinearRgba::WHITE,
-            light: LightDef::DEFAULT,
-            texture_id: 1,
-            flip_x: false,
-            animation: Animation::None,
-            group: 0,
-            layer: 0,
-            visibility_mask: 0,
-            group_alpha: 1.0,
-            id: None,
-        };
+        // elem_top_z has higher Z (10.0) but is transparent at (0, 0).
+        let mut elem_top_z = test_renderable(1, 10.0, 1);
+        elem_top_z.definition_id = 10;
+        elem_top_z.position = Vec3::new(0.0, 20.0, 10.0);
+        elem_top_z.altitude_order = 1;
+        elem_top_z.texture_size = UVec2::new(2, 2);
+        elem_top_z.render_size = UVec2::new(20, 20);
 
-        // elem_solid has lower Z (5.0) and is solid (no image mapped, treated as opaque)
-        let elem_solid = Renderable {
-            uid: 2,
-            definition_id: 99, // not in sprite_assets -> treated as opaque
-            position: Vec3::new(0.0, 20.0, 5.0),
-            origin: (0, 0),
-            cell_x: 0,
-            cell_y: 0,
-            cell_z: 0,
-            height: 0,
-            altitude_order: 0,
-            before_mobile: false,
-            hashcode: 0,
-            texture_size: UVec2::new(2, 2),
-            render_size: UVec2::new(20, 20),
-            color: LinearRgba::WHITE,
-            color_tinted: LinearRgba::WHITE,
-            light: LightDef::DEFAULT,
-            texture_id: 2,
-            flip_x: false,
-            animation: Animation::None,
-            group: 0,
-            layer: 0,
-            visibility_mask: 0,
-            group_alpha: 1.0,
-            id: None,
-        };
+        // elem_solid has lower Z (5.0) and is solid (no image mapped, treated as opaque).
+        let mut elem_solid = test_renderable(2, 5.0, 0);
+        elem_solid.definition_id = 99; // not in sprite_assets -> treated as opaque
+        elem_solid.position = Vec3::new(0.0, 20.0, 5.0);
+        elem_solid.texture_size = UVec2::new(2, 2);
+        elem_solid.render_size = UVec2::new(20, 20);
+        elem_solid.texture_id = 2;
 
-        let mut renderer = MapRenderer {
-            rtree: RTree::bulk_load(vec![elem_top_z.clone(), elem_solid.clone()]),
-            uid_envelopes: HashMap::new(),
-            next_uid: 3,
-            visible: HashSet::new(),
-            spare_visible: HashSet::new(),
-            pending_despawns: Vec::new(),
-            dragged_entity: None,
-            sprite_assets,
-            center: Vec2::ZERO,
-            used_definitions: vec![10, 99],
-            available_layers: vec![0],
-            available_groups: vec![0],
-            active_camera_group: 0,
-            cell_altitudes: HashMap::new(),
-            light_map: LightMap::default(),
-            masks: TgamMaskLibrary::default(),
-        };
-        renderer.uid_envelopes.insert(1, elem_top_z.envelope());
-        renderer.uid_envelopes.insert(2, elem_solid.envelope());
+        let mut renderer = test_renderer(vec![elem_top_z, elem_solid]);
+        renderer.sprite_assets = sprite_assets;
 
         let settings = MapViewSettings::default();
 

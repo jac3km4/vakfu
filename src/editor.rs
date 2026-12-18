@@ -1638,11 +1638,9 @@ fn line_geometry(spec: LineSpec) -> Option<(Vec2, Transform, Color)> {
 
 #[cfg(test)]
 mod tests {
-    use byte::TryRead;
-    use byte::ctx::LittleEndian;
-
     use super::*;
-    use crate::assets::{LightDef, LightMap, Map, MapSpriteLibrary, iso_to_screen};
+    use crate::assets::iso_to_screen;
+    use crate::test_support::{test_renderable, test_renderer};
 
     #[test]
     fn screen_to_iso_roundtrips_iso_to_screen() {
@@ -1657,43 +1655,15 @@ mod tests {
         let mut world = World::new();
         let spawned_entity = world.spawn_empty().id();
 
-        let (sprites, _) = MapSpriteLibrary::try_read(&0u32.to_le_bytes(), LittleEndian).unwrap();
-        let empty_zip = {
-            let mut buf = std::io::Cursor::new(Vec::new());
-            zip::ZipWriter::new(&mut buf).finish().unwrap();
-            buf.set_position(0);
-            buf
-        };
-        let map = Map::load(empty_zip).unwrap();
-        let mut renderer = MapRenderer::new(&map, &sprites, LightMap::default());
+        let mut renderer = test_renderer(Vec::new());
         let mut history = EditorHistory::default();
 
-        let mut initial = Renderable {
-            uid: renderer.allocate_uid(),
-            definition_id: 10,
-            position: Vec3::new(0.0, 0.0, 0.5),
-            origin: (0, 0),
-            cell_x: 1,
-            cell_y: 2,
-            cell_z: 0,
-            height: 0,
-            altitude_order: 0,
-            before_mobile: false,
-            hashcode: 0,
-            texture_size: UVec2::new(32, 32),
-            render_size: UVec2::new(32, 32),
-            color: LinearRgba::WHITE,
-            color_tinted: LinearRgba::WHITE,
-            light: LightDef::DEFAULT,
-            texture_id: 1,
-            flip_x: false,
-            animation: Animation::None,
-            group: 0,
-            layer: 0,
-            visibility_mask: 0,
-            group_alpha: 1.0,
-            id: None,
-        };
+        let mut initial = test_renderable(renderer.allocate_uid(), 0.5, 0);
+        initial.definition_id = 10;
+        initial.cell_x = 1;
+        initial.cell_y = 2;
+        initial.texture_size = UVec2::new(32, 32);
+        initial.render_size = UVec2::new(32, 32);
         renderer.insert_element(initial.clone());
 
         // Simulate rendering_system attaching a live Entity to the Renderable

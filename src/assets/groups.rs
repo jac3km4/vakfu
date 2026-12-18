@@ -96,10 +96,10 @@ impl GroupVisibility {
 #[cfg(test)]
 mod tests {
     use std::fs::File;
-    use std::io::Write;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
 
     use super::*;
+    use crate::test_support::{TempPath, write_jar};
 
     fn push_u16(buf: &mut Vec<u8>, value: u16) {
         buf.extend_from_slice(&value.to_le_bytes());
@@ -159,73 +159,42 @@ mod tests {
         bytes
     }
 
-    fn temporary_root(name: &str) -> PathBuf {
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        std::env::temp_dir().join(format!(
-            "vakfu-groups-{name}-{}-{unique}",
-            std::process::id()
-        ))
-    }
-
-    fn write_jar(path: &Path, entries: &[(&str, &[u8])]) {
-        let file = File::create(path).unwrap();
-        let mut writer = zip::ZipWriter::new(file);
-        let options = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Stored);
-        for (name, bytes) in entries {
-            writer.start_file(*name, options).unwrap();
-            writer.write_all(bytes).unwrap();
-        }
-        writer.finish().unwrap();
-    }
-
     fn open_groups(path: &Path) -> Result<Option<GroupVisibility>, AssetError> {
         let file = File::open(path).unwrap();
         let mut archive = zip::ZipArchive::new(file).unwrap();
         GroupVisibility::load_from_archive(&mut archive)
     }
 
-    #[test]
-    fn loads_groups_lib_from_the_map_jar() {
-        let root = temporary_root("jar");
+    fn write_groups_jar(prefix: &str, entries: &[(&str, &[u8])]) -> TempPath {
+        let root = TempPath::dir(prefix);
         let gfx = root.join("gfx");
         std::fs::create_dir_all(&gfx).unwrap();
-        let groups = empty_visibility();
-        let jar = gfx.join("42.jar");
-        write_jar(&jar, &[("groups.lib", &groups)]);
+        write_jar(&gfx.join("42.jar"), entries);
+        root
+    }
+
+    #[test]
+    fn loads_groups_lib_from_the_map_jar() {
+        let root = write_groups_jar("groups-jar", &[("groups.lib", &empty_visibility())]);
+        let jar = root.join("gfx").join("42.jar");
 
         let visibility = open_groups(&jar).unwrap().unwrap();
         assert_eq!(visibility.layer_count(), 1);
-
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn missing_groups_lib_is_not_an_error() {
-        let root = temporary_root("missing");
-        let gfx = root.join("gfx");
-        std::fs::create_dir_all(&gfx).unwrap();
-        let jar = gfx.join("7.jar");
-        write_jar(&jar, &[("map", &[])]);
+        let root = write_groups_jar("groups-missing", &[("map", &[])]);
+        let jar = root.join("gfx").join("42.jar");
 
         assert!(open_groups(&jar).unwrap().is_none());
-
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn malformed_groups_lib_reports_a_decode_error() {
-        let root = temporary_root("malformed");
-        let gfx = root.join("gfx");
-        std::fs::create_dir_all(&gfx).unwrap();
-        let jar = gfx.join("9.jar");
-        write_jar(&jar, &[("groups.lib", &[0, 0, 1])]);
+        let root = write_groups_jar("groups-malformed", &[("groups.lib", &[0, 0, 1])]);
+        let jar = root.join("gfx").join("42.jar");
 
         assert!(matches!(open_groups(&jar), Err(AssetError::Decoding(_))));
-
-        std::fs::remove_dir_all(root).unwrap();
     }
 }
