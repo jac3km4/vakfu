@@ -206,6 +206,8 @@ pub struct EditorState {
     pub history: EditorHistory,
     /// Element state captured when an inspector drag/focus edit begins.
     inspector_before: Option<Renderable>,
+    /// Whether the Tint color picker popup was open on the previous frame.
+    tint_popup_open: bool,
     last_map_id: Option<i32>,
 }
 
@@ -232,6 +234,7 @@ impl Default for EditorState {
             ghost_def_id: None,
             history: EditorHistory::default(),
             inspector_before: None,
+            tint_popup_open: false,
             last_map_id: None,
         }
     }
@@ -246,13 +249,11 @@ impl EditorState {
         }
     }
 
-    /// Selects `uid`, discarding any in-progress inspector edit for the old
-    /// selection.
-    pub fn set_selected(&mut self, uid: Option<u64>) {
-        if self.selected_uid != uid {
-            self.selected_uid = uid;
-            self.inspector_before = None;
-        }
+    /// Selects `uid` after committing any in-progress inspector edit.
+    pub fn set_selected(&mut self, uid: Option<u64>, renderer: &MapRenderer) {
+        self.finish_inspector_edit(renderer);
+        self.tint_popup_open = false;
+        self.selected_uid = uid;
     }
 
     /// Records a finished inspector edit session as one undoable replacement.
@@ -274,7 +275,9 @@ impl EditorState {
     /// Clears transient map state and initializes the brush for a new map.
     pub fn reset_for_map(&mut self, map_id: i32, renderer: &MapRenderer) {
         self.last_map_id = Some(map_id);
-        self.set_selected(None);
+        self.selected_uid = None;
+        self.inspector_before = None;
+        self.tint_popup_open = false;
         self.drag_state = None;
         self.painting_active = false;
         self.last_painted_cell = None;
@@ -302,17 +305,34 @@ impl EditorState {
     }
 
     pub fn undo(&mut self, renderer: &mut MapRenderer) {
+        self.finish_inspector_edit(renderer);
         self.cancel_active_drag(renderer);
-        self.inspector_before = None;
-        let selected = self.history.undo(renderer);
-        self.set_selected(selected);
+        if self.history.can_undo() {
+            let selected = self.history.undo(renderer);
+            self.set_selected(selected, renderer);
+        }
     }
 
     pub fn redo(&mut self, renderer: &mut MapRenderer) {
+        self.finish_inspector_edit(renderer);
         self.cancel_active_drag(renderer);
-        self.inspector_before = None;
-        let selected = self.history.redo(renderer);
-        self.set_selected(selected);
+        if self.history.can_redo() {
+            let selected = self.history.redo(renderer);
+            self.set_selected(selected, renderer);
+        }
+    }
+
+    /// Removes `uid` and records an undoable action, committing any pending
+    /// inspector edit first.
+    pub fn erase_element(&mut self, renderer: &mut MapRenderer, uid: u64) {
+        self.finish_inspector_edit(renderer);
+        self.cancel_active_drag(renderer);
+        if let Some(removed) = renderer.remove_element(uid) {
+            self.history.push(EditAction::Remove(removed));
+        }
+        if self.selected_uid == Some(uid) {
+            self.set_selected(None, renderer);
+        }
     }
 
     /// Removes the selected element and records an undoable action.
@@ -320,12 +340,12 @@ impl EditorState {
         let Some(uid) = self.selected_uid else {
             return;
         };
+        self.finish_inspector_edit(renderer);
         self.cancel_active_drag(renderer);
-        self.inspector_before = None;
         if let Some(removed) = renderer.remove_element(uid) {
             self.history.push(EditAction::Remove(removed));
         }
-        self.set_selected(None);
+        self.set_selected(None, renderer);
     }
 
     /// Duplicates the selected element one cell to the right.
@@ -333,6 +353,8 @@ impl EditorState {
         let Some(uid) = self.selected_uid else {
             return;
         };
+        self.finish_inspector_edit(renderer);
+        self.cancel_active_drag(renderer);
         let Some(mut dup) = renderer.get_element(uid).cloned() else {
             return;
         };
@@ -341,7 +363,7 @@ impl EditorState {
         dup.id = None;
         dup.recompute_position(renderer);
         dup.retint(lighting);
-        self.set_selected(Some(dup.uid));
+        self.set_selected(Some(dup.uid), renderer);
         renderer.insert_element(dup.clone());
         self.history.push(EditAction::Place(dup));
     }
@@ -351,6 +373,8 @@ impl EditorState {
         let Some(uid) = self.selected_uid else {
             return;
         };
+        self.finish_inspector_edit(renderer);
+        self.cancel_active_drag(renderer);
         let Some(before) = renderer.get_element(uid).cloned() else {
             return;
         };
@@ -368,17 +392,20 @@ impl EditorState {
     pub fn nudge_z(&mut self, renderer: &mut MapRenderer, lighting: &LightingState, delta: i16) {
         if self.tool == EditorTool::Select
             && let Some(uid) = self.selected_uid
-            && let Some(before) = renderer.get_element(uid).cloned()
         {
-            let mut after = before.clone();
-            after.cell_z = after.cell_z.saturating_add(delta);
-            after.recompute_position(renderer);
-            after.retint(lighting);
-            renderer.update_element(after.clone());
-            self.history.push(EditAction::Replace { before, after });
-        } else {
-            self.brush.target_z = self.brush.target_z.saturating_add(delta);
+            self.finish_inspector_edit(renderer);
+            self.cancel_active_drag(renderer);
+            if let Some(before) = renderer.get_element(uid).cloned() {
+                let mut after = before.clone();
+                after.cell_z = after.cell_z.saturating_add(delta);
+                after.recompute_position(renderer);
+                after.retint(lighting);
+                renderer.update_element(after.clone());
+                self.history.push(EditAction::Replace { before, after });
+                return;
+            }
         }
+        self.brush.target_z = self.brush.target_z.saturating_add(delta);
     }
 
     /// Copies a picked element's appearance and placement into the brush.
@@ -409,21 +436,20 @@ impl EditorState {
         let Some(drag) = self.drag_state.take() else {
             return;
         };
+        self.finish_inspector_edit(renderer);
         if drag.current_cell == (drag.before.cell_x, drag.before.cell_y) {
             return;
         }
-        let Some(mut after) = renderer.get_element(drag.uid).cloned() else {
+        let Some(before) = renderer.get_element(drag.uid).cloned() else {
             return;
         };
+        let mut after = before.clone();
         after.cell_x = drag.current_cell.0;
         after.cell_y = drag.current_cell.1;
         after.recompute_position(renderer);
         after.retint(lighting);
         renderer.update_element(after.clone());
-        self.history.push(EditAction::Replace {
-            before: drag.before,
-            after,
-        });
+        self.history.push(EditAction::Replace { before, after });
     }
 
     fn get_or_register_texture(
@@ -1032,39 +1058,45 @@ fn inspector_panel_ui(
                             edited.color.blue,
                             edited.color.alpha,
                         ];
+                        let popup_id = ui.auto_id_with("popup");
                         let response = ui.color_edit_button_rgba_unmultiplied(&mut rgba);
+                        let popup_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
+                        let popup_closed = editor.tint_popup_open && !popup_open;
+                        editor.tint_popup_open = popup_open;
                         if response.changed() {
                             edited.color = LinearRgba::new(rgba[0], rgba[1], rgba[2], rgba[3]);
-                            edited.retint(lighting);
                             changed = true;
                         }
                         edit_started |= response.drag_started() || response.gained_focus();
-                        edit_finished |= response.drag_stopped() || response.lost_focus();
+                        edit_finished |=
+                            response.drag_stopped() || response.lost_focus() || popup_closed;
                         ui.end_row();
                     });
 
-                // Close any previous session before opening a new one, so that
-                // moving focus between fields records the finished edit and
-                // baselines the field that just gained focus.
-                if edit_finished {
-                    editor.finish_inspector_edit(renderer);
-                }
-                if edit_started {
+                let had_session = editor.inspector_before.is_some();
+                // A change without a fresh start event (such as a colour
+                // popup or a field kept focused across undo) opens a session
+                // lazily so the gesture still collapses to one undo entry.
+                if changed && editor.inspector_before.is_none() {
                     editor.inspector_before = Some(elem.clone());
                 }
                 if changed {
                     edited.recompute_position(renderer);
                     edited.retint(lighting);
                     renderer.update_element(edited.clone());
-                    // Edits that never opened a drag/focus session (such as a
-                    // colour popup) are recorded immediately; a tracked session
-                    // commits its final state once on release/focus loss.
-                    if editor.inspector_before.is_none() {
-                        editor.history.push(EditAction::Replace {
-                            before: elem,
-                            after: edited,
-                        });
-                    }
+                }
+                // Close the session after applying this frame's change so a
+                // release frame's final delta joins the same undo entry.
+                if edit_finished {
+                    editor.finish_inspector_edit(renderer);
+                }
+                // Moving focus between fields closes the old session above
+                // and baselines this frame's settled state for the new field.
+                if edit_started
+                    && (!edit_finished || had_session)
+                    && editor.inspector_before.is_none()
+                {
+                    editor.inspector_before = Some(if changed { edited } else { elem });
                 }
 
                 ui.separator();
@@ -1085,6 +1117,7 @@ fn inspector_panel_ui(
                     }
                 });
             } else {
+                editor.tint_popup_open = false;
                 brush_panel_ui(ui, editor);
             }
         });
@@ -1287,7 +1320,7 @@ pub fn editor_input_system(params: EditorInputParams<'_, '_>) {
                             .pick_at_world(world_pos.x, world_pos.y, &settings, &images, elapsed)
                             .cloned()
                         {
-                            editor.set_selected(Some(picked.uid));
+                            editor.set_selected(Some(picked.uid), &renderer);
                             renderer.dragged_entity = picked.id;
                             let hover =
                                 screen_to_iso(world_pos.x, world_pos.y, i32::from(picked.cell_z));
@@ -1298,7 +1331,7 @@ pub fn editor_input_system(params: EditorInputParams<'_, '_>) {
                                 before: picked,
                             });
                         } else {
-                            editor.set_selected(None);
+                            editor.set_selected(None, &renderer);
                         }
                     }
                     EditorTool::Place => {
@@ -1323,12 +1356,7 @@ pub fn editor_input_system(params: EditorInputParams<'_, '_>) {
                             .pick_at_world(world_pos.x, world_pos.y, &settings, &images, elapsed)
                             .cloned()
                         {
-                            if editor.selected_uid == Some(picked.uid) {
-                                editor.set_selected(None);
-                            }
-                            if let Some(removed) = renderer.remove_element(picked.uid) {
-                                editor.history.push(EditAction::Remove(removed));
-                            }
+                            editor.erase_element(&mut renderer, picked.uid);
                         }
                     }
                     EditorTool::Eyedropper => {}
@@ -1390,12 +1418,7 @@ pub fn editor_input_system(params: EditorInputParams<'_, '_>) {
                 .pick_at_world(world_pos.x, world_pos.y, &settings, &images, elapsed)
                 .cloned()
         {
-            if editor.selected_uid == Some(picked.uid) {
-                editor.set_selected(None);
-            }
-            if let Some(removed) = renderer.remove_element(picked.uid) {
-                editor.history.push(EditAction::Remove(removed));
-            }
+            editor.erase_element(&mut renderer, picked.uid);
         }
     }
 }
@@ -1465,7 +1488,7 @@ impl PlacementContext<'_> {
                 self.renderer
                     .place_above(min_front_z, Some(anchor_uid), elem.envelope(), None);
         }
-        self.editor.set_selected(Some(elem.uid));
+        self.editor.set_selected(Some(elem.uid), self.renderer);
         self.renderer.insert_element(elem.clone());
         self.editor.history.push(EditAction::Place(elem));
     }
@@ -1826,7 +1849,7 @@ mod tests {
     fn inspector_edit_session_records_a_single_replacement() {
         let mut renderer = test_renderer(vec![test_renderable(1, 5.0, 0)]);
         let mut editor = EditorState::default();
-        editor.set_selected(Some(1));
+        editor.set_selected(Some(1), &renderer);
         editor.inspector_before = renderer.get_element(1).cloned();
 
         let mut edited = renderer.get_element(1).unwrap().clone();
@@ -1846,7 +1869,7 @@ mod tests {
     fn inspector_no_op_session_records_nothing() {
         let renderer = test_renderer(vec![test_renderable(1, 5.0, 0)]);
         let mut editor = EditorState::default();
-        editor.set_selected(Some(1));
+        editor.set_selected(Some(1), &renderer);
         editor.inspector_before = renderer.get_element(1).cloned();
         editor.finish_inspector_edit(&renderer);
 
@@ -1855,17 +1878,63 @@ mod tests {
     }
 
     #[test]
-    fn changing_selection_discards_the_pending_inspector_baseline() {
-        let renderer = test_renderer(vec![test_renderable(1, 5.0, 0), test_renderable(2, 6.0, 1)]);
+    fn changing_selection_commits_the_pending_inspector_edit() {
+        let mut renderer =
+            test_renderer(vec![test_renderable(1, 5.0, 0), test_renderable(2, 6.0, 1)]);
         let mut editor = EditorState::default();
-        editor.set_selected(Some(1));
+        editor.set_selected(Some(1), &renderer);
         editor.inspector_before = renderer.get_element(1).cloned();
 
-        editor.set_selected(Some(2));
-        assert!(editor.inspector_before.is_none());
+        let mut edited = renderer.get_element(1).unwrap().clone();
+        edited.cell_x = 5;
+        edited.recompute_position(&mut renderer);
+        renderer.update_element(edited);
 
-        editor.finish_inspector_edit(&renderer);
-        assert_eq!(editor.history.undo_len(), 0);
+        editor.set_selected(Some(2), &renderer);
+        assert!(editor.inspector_before.is_none());
+        assert_eq!(editor.selected_uid, Some(2));
+        assert_eq!(editor.history.undo_len(), 1);
+
+        editor.undo(&mut renderer);
+        assert_eq!(renderer.get_element(1).unwrap().cell_x, 0);
+    }
+
+    #[test]
+    fn selecting_the_same_element_commits_pending_inspector_edit_before_drag() {
+        let mut renderer = test_renderer(vec![test_renderable(1, 5.0, 0)]);
+        let lighting = LightingState::default();
+        let mut editor = EditorState::default();
+        editor.set_selected(Some(1), &renderer);
+        editor.inspector_before = renderer.get_element(1).cloned();
+        editor.tint_popup_open = true;
+
+        let tint = LinearRgba::new(0.5, 0.25, 0.75, 1.0);
+        let mut tinted = renderer.get_element(1).unwrap().clone();
+        tinted.color = tint;
+        tinted.retint(&lighting);
+        renderer.update_element(tinted.clone());
+
+        editor.set_selected(Some(1), &renderer);
+        assert!(editor.inspector_before.is_none());
+        assert!(!editor.tint_popup_open);
+        assert_eq!(editor.history.undo_len(), 1);
+
+        editor.drag_state = Some(DragState {
+            uid: 1,
+            before: tinted,
+            cell_offset: (0, 0),
+            current_cell: (3, 4),
+        });
+        editor.commit_drag(&mut renderer, &lighting);
+        assert_eq!(editor.history.undo_len(), 2);
+
+        editor.undo(&mut renderer);
+        let after_drag_undo = renderer.get_element(1).unwrap();
+        assert_eq!((after_drag_undo.cell_x, after_drag_undo.cell_y), (0, 0));
+        assert_eq!(after_drag_undo.color, tint);
+
+        editor.undo(&mut renderer);
+        assert_eq!(renderer.get_element(1).unwrap().color, LinearRgba::WHITE);
     }
 
     #[test]
@@ -1914,6 +1983,36 @@ mod tests {
         assert!(renderer.get_element(placed.uid).is_some());
         assert_eq!(history.redo(&mut renderer), None);
         assert!(renderer.get_element(placed.uid).is_none());
+    }
+
+    #[test]
+    fn no_op_undo_and_redo_preserve_selection() {
+        let mut renderer = test_renderer(vec![test_renderable(1, 5.0, 0)]);
+        let mut editor = EditorState::default();
+        editor.set_selected(Some(1), &renderer);
+
+        editor.undo(&mut renderer);
+        assert_eq!(editor.selected_uid, Some(1));
+        editor.redo(&mut renderer);
+        assert_eq!(editor.selected_uid, Some(1));
+    }
+
+    #[test]
+    fn redo_commits_pending_inspector_edit_without_clearing_selection() {
+        let mut renderer = test_renderer(vec![test_renderable(1, 5.0, 0)]);
+        let mut editor = EditorState::default();
+        editor.set_selected(Some(1), &renderer);
+        editor.inspector_before = renderer.get_element(1).cloned();
+
+        let mut edited = renderer.get_element(1).unwrap().clone();
+        edited.cell_x = 5;
+        edited.recompute_position(&mut renderer);
+        renderer.update_element(edited);
+
+        editor.redo(&mut renderer);
+        assert_eq!(editor.selected_uid, Some(1));
+        assert_eq!(editor.history.undo_len(), 1);
+        assert_eq!(renderer.get_element(1).unwrap().cell_x, 5);
     }
 
     #[test]
@@ -1968,10 +2067,20 @@ mod tests {
     fn duplicate_selected_offsets_and_records_placement() {
         let mut renderer = test_renderer(vec![test_renderable(1, 5.0, 0)]);
         let mut editor = EditorState::default();
-        editor.set_selected(Some(1));
+        editor.set_selected(Some(1), &renderer);
+        let before = renderer.get_element(1).unwrap().clone();
+        editor.drag_state = Some(DragState {
+            uid: 1,
+            before,
+            cell_offset: (0, 0),
+            current_cell: (2, 3),
+        });
+        renderer.dragged_entity = Some(World::new().spawn_empty().id());
 
         editor.duplicate_selected(&mut renderer, &LightingState::default());
         assert_eq!(editor.selected_uid, Some(2));
+        assert!(editor.drag_state.is_none());
+        assert!(renderer.dragged_entity.is_none());
         let dup = renderer.get_element(2).unwrap();
         assert_eq!(dup.cell_x, 1);
         assert_eq!(dup.definition_id, 1);
@@ -1986,7 +2095,7 @@ mod tests {
         let mut renderer = test_renderer(vec![test_renderable(1, 5.0, 0)]);
         let before = renderer.get_element(1).unwrap().clone();
         let mut editor = EditorState::default();
-        editor.set_selected(Some(1));
+        editor.set_selected(Some(1), &renderer);
         editor.drag_state = Some(DragState {
             uid: 1,
             before,
@@ -2009,12 +2118,60 @@ mod tests {
     }
 
     #[test]
+    fn delete_selected_commits_pending_inspector_edit_before_removing() {
+        let mut renderer = test_renderer(vec![test_renderable(1, 5.0, 0)]);
+        let mut editor = EditorState::default();
+        editor.set_selected(Some(1), &renderer);
+        editor.inspector_before = renderer.get_element(1).cloned();
+
+        let mut edited = renderer.get_element(1).unwrap().clone();
+        edited.cell_x = 5;
+        edited.recompute_position(&mut renderer);
+        renderer.update_element(edited);
+
+        editor.delete_selected(&mut renderer);
+        assert_eq!(editor.history.undo_len(), 2);
+        assert!(renderer.get_element(1).is_none());
+
+        editor.undo(&mut renderer);
+        assert_eq!(renderer.get_element(1).unwrap().cell_x, 5);
+        editor.undo(&mut renderer);
+        assert_eq!(renderer.get_element(1).unwrap().cell_x, 0);
+    }
+
+    #[test]
+    fn erase_element_commits_pending_inspector_edit_before_removing_other_element() {
+        let mut renderer =
+            test_renderer(vec![test_renderable(1, 5.0, 0), test_renderable(2, 6.0, 1)]);
+        let mut editor = EditorState::default();
+        editor.set_selected(Some(1), &renderer);
+        editor.inspector_before = renderer.get_element(1).cloned();
+
+        let mut edited = renderer.get_element(1).unwrap().clone();
+        edited.cell_x = 5;
+        edited.recompute_position(&mut renderer);
+        renderer.update_element(edited);
+
+        editor.erase_element(&mut renderer, 2);
+        assert!(renderer.get_element(2).is_none());
+        assert_eq!(editor.selected_uid, Some(1));
+        assert_eq!(editor.history.undo_len(), 2);
+
+        editor.undo(&mut renderer);
+        assert!(renderer.get_element(2).is_some());
+        assert_eq!(renderer.get_element(1).unwrap().cell_x, 5);
+
+        editor.undo(&mut renderer);
+        assert_eq!(renderer.get_element(1).unwrap().cell_x, 0);
+    }
+
+    #[test]
     fn nudge_z_updates_selection_or_brush() {
         let mut renderer = test_renderer(vec![test_renderable(1, 5.0, 0)]);
         let mut editor = EditorState::default();
         let lighting = LightingState::default();
         editor.tool = EditorTool::Select;
-        editor.set_selected(Some(1));
+        editor.set_selected(Some(1), &renderer);
 
         editor.nudge_z(&mut renderer, &lighting, 2);
         assert_eq!(renderer.get_element(1).unwrap().cell_z, 2);
@@ -2059,16 +2216,50 @@ mod tests {
     }
 
     #[test]
+    fn commit_drag_commits_pending_inspector_edit_before_moving() {
+        let mut renderer = test_renderer(vec![test_renderable(1, 5.0, 0)]);
+        let lighting = LightingState::default();
+        let mut editor = EditorState::default();
+        editor.set_selected(Some(1), &renderer);
+        editor.inspector_before = renderer.get_element(1).cloned();
+        editor.drag_state = Some(DragState {
+            uid: 1,
+            before: renderer.get_element(1).unwrap().clone(),
+            cell_offset: (0, 0),
+            current_cell: (3, 4),
+        });
+
+        let tint = LinearRgba::new(0.5, 0.25, 0.75, 1.0);
+        let mut tinted = renderer.get_element(1).unwrap().clone();
+        tinted.color = tint;
+        tinted.retint(&lighting);
+        renderer.update_element(tinted);
+
+        editor.commit_drag(&mut renderer, &lighting);
+        assert_eq!(editor.history.undo_len(), 2);
+
+        editor.undo(&mut renderer);
+        let after_drag_undo = renderer.get_element(1).unwrap();
+        assert_eq!((after_drag_undo.cell_x, after_drag_undo.cell_y), (0, 0));
+        assert_eq!(after_drag_undo.color, tint);
+
+        editor.undo(&mut renderer);
+        assert_eq!(renderer.get_element(1).unwrap().color, LinearRgba::WHITE);
+    }
+
+    #[test]
     fn reset_for_map_clears_transient_state_and_history() {
         let renderer = test_renderer(vec![test_renderable(1, 5.0, 0)]);
         let mut editor = EditorState::default();
-        editor.set_selected(Some(1));
+        editor.set_selected(Some(1), &renderer);
         editor
             .history
             .push(EditAction::Place(test_renderable(99, 0.0, 0)));
         editor.painting_active = true;
         editor.erasing_active = true;
         editor.last_painted_cell = Some((1, 2));
+        editor.inspector_before = renderer.get_element(1).cloned();
+        editor.tint_popup_open = true;
         editor.brush.snap_to_surface = false;
         editor.brush.target_z = 9;
         editor.brush.definition_id = None;
@@ -2082,6 +2273,7 @@ mod tests {
         assert_eq!(editor.last_painted_cell, None);
         assert_eq!(editor.history.undo_len(), 0);
         assert!(editor.inspector_before.is_none());
+        assert!(!editor.tint_popup_open);
         assert_eq!(editor.brush.definition_id, Some(1));
         assert_eq!(editor.brush.target_z, renderer.default_ground_z());
         assert!(editor.egui_textures.is_empty());
