@@ -271,6 +271,161 @@ impl EditorState {
         }
     }
 
+    /// Clears transient map state and initializes the brush for a new map.
+    pub fn reset_for_map(&mut self, map_id: i32, renderer: &MapRenderer) {
+        self.last_map_id = Some(map_id);
+        self.set_selected(None);
+        self.drag_state = None;
+        self.painting_active = false;
+        self.last_painted_cell = None;
+        self.erasing_active = false;
+        self.history.clear();
+        // Image handles now live in the new renderer's cache; drop the egui
+        // ids so switching through maps does not accumulate textures.
+        self.egui_textures.clear();
+        let ground_z = renderer.default_ground_z();
+        self.hovered_surface_z = ground_z;
+        if !self.brush.snap_to_surface {
+            self.brush.target_z = ground_z;
+        }
+        if self.brush.definition_id.is_none()
+            && let Some(&first_def) = renderer.used_definitions().first()
+        {
+            self.brush.definition_id = Some(first_def);
+        }
+    }
+
+    /// Cancels an in-progress drag, restoring pointer ownership to the renderer.
+    pub fn cancel_active_drag(&mut self, renderer: &mut MapRenderer) {
+        self.drag_state = None;
+        renderer.dragged_entity = None;
+    }
+
+    pub fn undo(&mut self, renderer: &mut MapRenderer) {
+        self.cancel_active_drag(renderer);
+        self.inspector_before = None;
+        let selected = self.history.undo(renderer);
+        self.set_selected(selected);
+    }
+
+    pub fn redo(&mut self, renderer: &mut MapRenderer) {
+        self.cancel_active_drag(renderer);
+        self.inspector_before = None;
+        let selected = self.history.redo(renderer);
+        self.set_selected(selected);
+    }
+
+    /// Removes the selected element and records an undoable action.
+    pub fn delete_selected(&mut self, renderer: &mut MapRenderer) {
+        let Some(uid) = self.selected_uid else {
+            return;
+        };
+        self.cancel_active_drag(renderer);
+        self.inspector_before = None;
+        if let Some(removed) = renderer.remove_element(uid) {
+            self.history.push(EditAction::Remove(removed));
+        }
+        self.set_selected(None);
+    }
+
+    /// Duplicates the selected element one cell to the right.
+    pub fn duplicate_selected(&mut self, renderer: &mut MapRenderer, lighting: &LightingState) {
+        let Some(uid) = self.selected_uid else {
+            return;
+        };
+        let Some(mut dup) = renderer.get_element(uid).cloned() else {
+            return;
+        };
+        dup.uid = renderer.allocate_uid();
+        dup.cell_x += 1;
+        dup.id = None;
+        dup.recompute_position(renderer);
+        dup.retint(lighting);
+        self.set_selected(Some(dup.uid));
+        renderer.insert_element(dup.clone());
+        self.history.push(EditAction::Place(dup));
+    }
+
+    /// Moves the selected element to the front or back of its Z stack.
+    pub fn reorder_selected_z(&mut self, renderer: &mut MapRenderer, to_front: bool) {
+        let Some(uid) = self.selected_uid else {
+            return;
+        };
+        let Some(before) = renderer.get_element(uid).cloned() else {
+            return;
+        };
+        let mut after = before.clone();
+        after.position.z = if to_front {
+            renderer.frontmost_z_for(after.envelope(), Some(uid))
+        } else {
+            renderer.backmost_z_for(after.envelope(), Some(uid))
+        };
+        renderer.update_element(after.clone());
+        self.history.push(EditAction::Replace { before, after });
+    }
+
+    /// Adjusts the selected element's Z in Select mode, or the brush Z otherwise.
+    pub fn nudge_z(&mut self, renderer: &mut MapRenderer, lighting: &LightingState, delta: i16) {
+        if self.tool == EditorTool::Select
+            && let Some(uid) = self.selected_uid
+            && let Some(before) = renderer.get_element(uid).cloned()
+        {
+            let mut after = before.clone();
+            after.cell_z = after.cell_z.saturating_add(delta);
+            after.recompute_position(renderer);
+            after.retint(lighting);
+            renderer.update_element(after.clone());
+            self.history.push(EditAction::Replace { before, after });
+        } else {
+            self.brush.target_z = self.brush.target_z.saturating_add(delta);
+        }
+    }
+
+    /// Copies a picked element's appearance and placement into the brush.
+    pub fn apply_eyedropper(&mut self, picked: &Renderable) {
+        self.brush.definition_id = Some(picked.definition_id);
+        if self.brush.snap_to_surface {
+            self.hovered_surface_z = picked.cell_z;
+            self.brush.target_z = 0;
+        } else {
+            self.brush.target_z = picked.cell_z;
+        }
+        self.brush.height = picked.height;
+        self.brush.altitude_order = picked.altitude_order;
+        self.brush.layer = picked.layer;
+        self.brush.group = picked.group;
+        self.brush.color = [
+            picked.color.red,
+            picked.color.green,
+            picked.color.blue,
+            picked.color.alpha,
+        ];
+        self.tool = EditorTool::Place;
+    }
+
+    /// Commits a finished element drag to the spatial index and undo history.
+    pub fn commit_drag(&mut self, renderer: &mut MapRenderer, lighting: &LightingState) {
+        renderer.dragged_entity = None;
+        let Some(drag) = self.drag_state.take() else {
+            return;
+        };
+        if drag.current_cell == (drag.before.cell_x, drag.before.cell_y) {
+            return;
+        }
+        let Some(mut after) = renderer.get_element(drag.uid).cloned() else {
+            return;
+        };
+        after.cell_x = drag.current_cell.0;
+        after.cell_y = drag.current_cell.1;
+        after.recompute_position(renderer);
+        after.retint(lighting);
+        renderer.update_element(after.clone());
+        self.history.push(EditAction::Replace {
+            before: drag.before,
+            after,
+        });
+    }
+
     fn get_or_register_texture(
         &mut self,
         def: &MapSpriteDefinition,
@@ -305,6 +460,21 @@ pub struct EditorUiParams<'w, 's> {
     change_map: MessageWriter<'w, ChangeMapEvent>,
 }
 
+#[derive(Debug, Default)]
+struct ToolbarActions {
+    undo: bool,
+    redo: bool,
+    reset_camera: bool,
+}
+
+#[derive(Debug, Default)]
+struct InspectorActions {
+    bring_front: bool,
+    send_back: bool,
+    duplicate: bool,
+    delete: bool,
+}
+
 pub fn editor_ui_system(params: EditorUiParams<'_, '_>) -> Result {
     let EditorUiParams {
         mut contexts,
@@ -320,34 +490,10 @@ pub fn editor_ui_system(params: EditorUiParams<'_, '_>) -> Result {
         mut change_map,
     } = params;
     if editor.last_map_id != Some(catalog.current_map_id) {
-        editor.last_map_id = Some(catalog.current_map_id);
-        editor.set_selected(None);
-        editor.drag_state = None;
-        editor.history.clear();
-        // Image handles now live in the new renderer's cache; drop the egui
-        // ids so switching through maps does not accumulate textures.
-        editor.egui_textures.clear();
-        let ground_z = renderer.default_ground_z();
-        editor.hovered_surface_z = ground_z;
-        if !editor.brush.snap_to_surface {
-            editor.brush.target_z = ground_z;
-        }
-        if editor.brush.definition_id.is_none()
-            && let Some(&first_def) = renderer.used_definitions().first()
-        {
-            editor.brush.definition_id = Some(first_def);
-        }
+        editor.reset_for_map(catalog.current_map_id, &renderer);
     }
 
     let mut edited_settings = settings.clone();
-    let mut undo_clicked = false;
-    let mut redo_clicked = false;
-    let mut reset_cam_clicked = false;
-    let mut duplicate_clicked = false;
-    let mut delete_clicked = false;
-    let mut bring_front_clicked = false;
-    let mut send_back_clicked = false;
-
     let ctx = contexts.ctx_mut()?.clone();
     let mut viewport_ui = egui::Ui::new(
         ctx.clone(),
@@ -357,8 +503,85 @@ pub fn editor_ui_system(params: EditorUiParams<'_, '_>) -> Result {
             .max_rect(ctx.viewport_rect()),
     );
 
-    // Top Toolbar
-    egui::Panel::top("editor_top_bar").show(&mut viewport_ui, |ui| {
+    let toolbar = top_bar_ui(
+        &mut viewport_ui,
+        &mut editor,
+        &mut edited_settings,
+        &catalog,
+        &day_light,
+        &mut change_map,
+    );
+    status_bar_ui(
+        &mut viewport_ui,
+        &editor,
+        &edited_settings,
+        &groups,
+        &renderer,
+        &camera_controller,
+    );
+    palette_panel_ui(
+        &mut viewport_ui,
+        &mut editor,
+        &mut renderer,
+        &mut edited_settings,
+        &catalog,
+        &groups,
+        &assets,
+        &mut atlas_layouts,
+        &mut contexts,
+    );
+    let inspector = inspector_panel_ui(
+        &mut viewport_ui,
+        &mut editor,
+        &mut renderer,
+        &catalog,
+        &edited_settings.lighting,
+    );
+
+    let avail = viewport_ui.available_rect_before_wrap();
+    camera_controller.canvas_rect = Some(Rect::from_corners(
+        Vec2::new(avail.min.x, avail.min.y),
+        Vec2::new(avail.max.x, avail.max.y),
+    ));
+
+    if toolbar.undo {
+        editor.undo(&mut renderer);
+    }
+    if toolbar.redo {
+        editor.redo(&mut renderer);
+    }
+    if toolbar.reset_camera {
+        let center = renderer.center();
+        camera_controller.target_position = Vec3::new(center.x, center.y, 0.0);
+        camera_controller.target_zoom = 1.0;
+    }
+    if inspector.bring_front {
+        editor.reorder_selected_z(&mut renderer, true);
+    }
+    if inspector.send_back {
+        editor.reorder_selected_z(&mut renderer, false);
+    }
+    if inspector.duplicate {
+        editor.duplicate_selected(&mut renderer, &edited_settings.lighting);
+    }
+    if inspector.delete {
+        editor.delete_selected(&mut renderer);
+    }
+
+    settings.set_if_neq(edited_settings);
+    Ok(())
+}
+
+fn top_bar_ui(
+    viewport_ui: &mut egui::Ui,
+    editor: &mut EditorState,
+    settings: &mut MapViewSettings,
+    catalog: &MapCatalog,
+    day_light: &DayLightTable,
+    change_map: &mut MessageWriter<'_, ChangeMapEvent>,
+) -> ToolbarActions {
+    let mut actions = ToolbarActions::default();
+    egui::Panel::top("editor_top_bar").show(viewport_ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.strong("vakfu editor");
             ui.separator();
@@ -381,14 +604,14 @@ pub fn editor_ui_system(params: EditorUiParams<'_, '_>) -> Result {
                 .on_hover_text("Ctrl+Z")
                 .clicked()
             {
-                undo_clicked = true;
+                actions.undo = true;
             }
             if ui
                 .add_enabled(editor.history.can_redo(), egui::Button::new("↷ Redo"))
                 .on_hover_text("Ctrl+Shift+Z / Ctrl+Y")
                 .clicked()
             {
-                redo_clicked = true;
+                actions.redo = true;
             }
 
             ui.separator();
@@ -396,25 +619,34 @@ pub fn editor_ui_system(params: EditorUiParams<'_, '_>) -> Result {
             map_selector_ui(
                 ui,
                 "editor_map_selector",
-                &catalog,
+                catalog,
                 &mut editor.map_search,
-                &mut change_map,
+                change_map,
             );
 
             ui.separator();
             ui.checkbox(&mut editor.show_grid, "Grid");
-            ui.checkbox(&mut edited_settings.enable_light, "Light");
+            ui.checkbox(&mut settings.enable_light, "Light");
             ui.menu_button("☀", |ui| {
-                lighting_controls_ui(ui, &mut edited_settings, &day_light);
+                lighting_controls_ui(ui, settings, day_light);
             });
             if ui.button("Center").clicked() {
-                reset_cam_clicked = true;
+                actions.reset_camera = true;
             }
         });
     });
+    actions
+}
 
-    // Bottom Status Bar
-    egui::Panel::bottom("editor_status_bar").show(&mut viewport_ui, |ui| {
+fn status_bar_ui(
+    viewport_ui: &mut egui::Ui,
+    editor: &EditorState,
+    settings: &MapViewSettings,
+    groups: &GroupVisibilityState,
+    renderer: &MapRenderer,
+    camera_controller: &CameraController,
+) {
+    egui::Panel::bottom("editor_status_bar").show(viewport_ui, |ui| {
         ui.horizontal(|ui| {
             if let Some((cx, cy)) = editor.hovered_cell {
                 ui.monospace(format!("Cell: ({cx}, {cy})"));
@@ -424,9 +656,9 @@ pub fn editor_ui_system(params: EditorUiParams<'_, '_>) -> Result {
             ui.separator();
             ui.monospace(format!("Z: {}", editor.effective_brush_z()));
             ui.separator();
-            let (group, group_mode) = if edited_settings.group_filter_on {
-                (edited_settings.group, "filter")
-            } else if edited_settings.auto_group_visibility && groups.0.is_some() {
+            let (group, group_mode) = if settings.group_filter_on {
+                (settings.group, "filter")
+            } else if settings.auto_group_visibility && groups.0.is_some() {
                 (renderer.active_camera_group(), "auto")
             } else {
                 (renderer.active_camera_group(), "all")
@@ -443,7 +675,20 @@ pub fn editor_ui_system(params: EditorUiParams<'_, '_>) -> Result {
             ui.label(editor.tool.hint());
         });
     });
+}
 
+#[allow(clippy::too_many_arguments)]
+fn palette_panel_ui(
+    viewport_ui: &mut egui::Ui,
+    editor: &mut EditorState,
+    renderer: &mut MapRenderer,
+    settings: &mut MapViewSettings,
+    catalog: &MapCatalog,
+    groups: &GroupVisibilityState,
+    assets: &AssetServer,
+    atlas_layouts: &mut Assets<TextureAtlasLayout>,
+    contexts: &mut EguiContexts<'_, '_>,
+) {
     // Left Dock: Sprite Palette, Layers & Groups
     const PALETTE_TILE_SIZE: f32 = 36.0;
     const PALETTE_TILE_SPACING: f32 = 4.0;
@@ -467,20 +712,20 @@ pub fn editor_ui_system(params: EditorUiParams<'_, '_>) -> Result {
         .default_size(default_panel_width)
         .min_size(min_panel_width)
         .resizable(true)
-        .show(&mut viewport_ui, |ui| {
+        .show(viewport_ui, |ui| {
             ui.heading("Layers");
             ui.horizontal_wrapped(|ui| {
                 if ui
-                    .selectable_label(!edited_settings.layer_filter_on, "All")
+                    .selectable_label(!settings.layer_filter_on, "All")
                     .clicked()
                 {
-                    edited_settings.layer_filter_on = false;
+                    settings.layer_filter_on = false;
                 }
                 for &layer in renderer.available_layers() {
-                    let active = edited_settings.layer_filter_on && edited_settings.layer == layer;
+                    let active = settings.layer_filter_on && settings.layer == layer;
                     if ui.selectable_label(active, format!("L{layer}")).clicked() {
-                        edited_settings.layer_filter_on = true;
-                        edited_settings.layer = layer;
+                        settings.layer_filter_on = true;
+                        settings.layer = layer;
                         editor.brush.layer = layer;
                     }
                 }
@@ -490,14 +735,13 @@ pub fn editor_ui_system(params: EditorUiParams<'_, '_>) -> Result {
             ui.heading("Groups");
             ui.horizontal_wrapped(|ui| {
                 let has_groups = groups.0.is_some();
-                let all_active = !edited_settings.group_filter_on
-                    && (!has_groups || !edited_settings.auto_group_visibility);
+                let all_active =
+                    !settings.group_filter_on && (!has_groups || !settings.auto_group_visibility);
                 if ui.selectable_label(all_active, "All").clicked() {
-                    edited_settings.group_filter_on = false;
-                    edited_settings.auto_group_visibility = false;
+                    settings.group_filter_on = false;
+                    settings.auto_group_visibility = false;
                 }
-                let auto_active =
-                    !edited_settings.group_filter_on && edited_settings.auto_group_visibility;
+                let auto_active = !settings.group_filter_on && settings.auto_group_visibility;
                 let auto_label = format!("Auto (G{})", renderer.active_camera_group());
                 if ui
                     .add_enabled(
@@ -507,14 +751,14 @@ pub fn editor_ui_system(params: EditorUiParams<'_, '_>) -> Result {
                     .on_disabled_hover_text("This map has no groups.lib metadata")
                     .clicked()
                 {
-                    edited_settings.group_filter_on = false;
-                    edited_settings.auto_group_visibility = true;
+                    settings.group_filter_on = false;
+                    settings.auto_group_visibility = true;
                 }
                 for &group in renderer.available_groups() {
-                    let active = edited_settings.group_filter_on && edited_settings.group == group;
+                    let active = settings.group_filter_on && settings.group == group;
                     if ui.selectable_label(active, format!("G{group}")).clicked() {
-                        edited_settings.group_filter_on = true;
-                        edited_settings.group = group;
+                        settings.group_filter_on = true;
+                        settings.group = group;
                         editor.brush.group = group;
                     }
                 }
@@ -603,10 +847,10 @@ pub fn editor_ui_system(params: EditorUiParams<'_, '_>) -> Result {
                                 };
                                 let tex_id = editor.get_or_register_texture(
                                     def,
-                                    &mut renderer,
-                                    &assets,
-                                    &mut atlas_layouts,
-                                    &mut contexts,
+                                    renderer,
+                                    assets,
+                                    atlas_layouts,
+                                    contexts,
                                 );
                                 let is_selected = editor.brush.definition_id == Some(def_id);
 
@@ -693,12 +937,20 @@ pub fn editor_ui_system(params: EditorUiParams<'_, '_>) -> Result {
                 .data_mut(|d| d.insert_persisted(palette_panel_id, state));
         }
     }
+}
 
-    // Right Dock: Inspector / Brush
+fn inspector_panel_ui(
+    viewport_ui: &mut egui::Ui,
+    editor: &mut EditorState,
+    renderer: &mut MapRenderer,
+    catalog: &MapCatalog,
+    lighting: &LightingState,
+) -> InspectorActions {
+    let mut actions = InspectorActions::default();
     egui::Panel::right("editor_inspector_panel")
         .default_size(250.0)
         .resizable(true)
-        .show(&mut viewport_ui, |ui| {
+        .show(viewport_ui, |ui| {
             if let Some(selected_uid) = editor.selected_uid
                 && let Some(elem) = renderer.get_element(selected_uid).cloned()
             {
@@ -783,7 +1035,7 @@ pub fn editor_ui_system(params: EditorUiParams<'_, '_>) -> Result {
                         let response = ui.color_edit_button_rgba_unmultiplied(&mut rgba);
                         if response.changed() {
                             edited.color = LinearRgba::new(rgba[0], rgba[1], rgba[2], rgba[3]);
-                            edited.retint(&settings.lighting);
+                            edited.retint(lighting);
                             changed = true;
                         }
                         edit_started |= response.drag_started() || response.gained_focus();
@@ -795,14 +1047,14 @@ pub fn editor_ui_system(params: EditorUiParams<'_, '_>) -> Result {
                 // moving focus between fields records the finished edit and
                 // baselines the field that just gained focus.
                 if edit_finished {
-                    editor.finish_inspector_edit(&renderer);
+                    editor.finish_inspector_edit(renderer);
                 }
                 if edit_started {
                     editor.inspector_before = Some(elem.clone());
                 }
                 if changed {
-                    edited.recompute_position(&mut renderer);
-                    edited.retint(&settings.lighting);
+                    edited.recompute_position(renderer);
+                    edited.retint(lighting);
                     renderer.update_element(edited.clone());
                     // Edits that never opened a drag/focus session (such as a
                     // colour popup) are recorded immediately; a tracked session
@@ -818,118 +1070,78 @@ pub fn editor_ui_system(params: EditorUiParams<'_, '_>) -> Result {
                 ui.separator();
                 ui.horizontal(|ui| {
                     if ui.button("Bring Front").clicked() {
-                        bring_front_clicked = true;
+                        actions.bring_front = true;
                     }
                     if ui.button("Send Back").clicked() {
-                        send_back_clicked = true;
+                        actions.send_back = true;
                     }
                 });
                 ui.horizontal(|ui| {
                     if ui.button("Duplicate [Ctrl+D]").clicked() {
-                        duplicate_clicked = true;
+                        actions.duplicate = true;
                     }
                     if ui.button("Delete [Del]").clicked() {
-                        delete_clicked = true;
+                        actions.delete = true;
                     }
                 });
             } else {
-                ui.heading("Brush");
-                if let Some(def_id) = editor.brush.definition_id {
-                    ui.label(format!("Active Sprite: #{def_id}"));
-                } else {
-                    ui.label("Select a sprite from the Palette");
-                }
-
-                ui.separator();
-                let prev_snap = editor.brush.snap_to_surface;
-                ui.checkbox(&mut editor.brush.snap_to_surface, "Snap Z to surface");
-                if prev_snap != editor.brush.snap_to_surface {
-                    if editor.brush.snap_to_surface {
-                        editor.brush.target_z = 0;
-                    } else {
-                        editor.brush.target_z = editor.hovered_surface_z;
-                    }
-                }
-
-                egui::Grid::new("brush_grid")
-                    .num_columns(2)
-                    .spacing([8.0, 6.0])
-                    .show(ui, |ui| {
-                        ui.label(if editor.brush.snap_to_surface {
-                            "Z Offset"
-                        } else {
-                            "Target Z"
-                        });
-                        ui.add(egui::DragValue::new(&mut editor.brush.target_z).speed(0.2));
-                        ui.end_row();
-
-                        ui.label("Height");
-                        ui.add(egui::DragValue::new(&mut editor.brush.height).speed(0.2));
-                        ui.end_row();
-
-                        ui.label("Alt Order");
-                        ui.add(egui::DragValue::new(&mut editor.brush.altitude_order).speed(0.2));
-                        ui.end_row();
-
-                        ui.label("Layer");
-                        ui.add(egui::DragValue::new(&mut editor.brush.layer).range(0..=127));
-                        ui.end_row();
-
-                        ui.label("Group");
-                        ui.add(egui::DragValue::new(&mut editor.brush.group));
-                        ui.end_row();
-
-                        ui.label("Tint");
-                        ui.color_edit_button_rgba_unmultiplied(&mut editor.brush.color);
-                        ui.end_row();
-                    });
+                brush_panel_ui(ui, editor);
             }
         });
+    actions
+}
 
-    let avail = viewport_ui.available_rect_before_wrap();
-    camera_controller.canvas_rect = Some(Rect::from_corners(
-        Vec2::new(avail.min.x, avail.min.y),
-        Vec2::new(avail.max.x, avail.max.y),
-    ));
+fn brush_panel_ui(ui: &mut egui::Ui, editor: &mut EditorState) {
+    ui.heading("Brush");
+    if let Some(def_id) = editor.brush.definition_id {
+        ui.label(format!("Active Sprite: #{def_id}"));
+    } else {
+        ui.label("Select a sprite from the Palette");
+    }
 
-    if undo_clicked {
-        let selected = editor.history.undo(&mut renderer);
-        editor.set_selected(selected);
-    }
-    if redo_clicked {
-        let selected = editor.history.redo(&mut renderer);
-        editor.set_selected(selected);
-    }
-    if reset_cam_clicked {
-        let center = renderer.center();
-        camera_controller.target_position = Vec3::new(center.x, center.y, 0.0);
-        camera_controller.target_zoom = 1.0;
-    }
-    if (bring_front_clicked || send_back_clicked)
-        && let Some(uid) = editor.selected_uid
-        && let Some(before) = renderer.get_element(uid).cloned()
-    {
-        let mut after = before.clone();
-        after.position.z = if bring_front_clicked {
-            renderer.frontmost_z_for(after.envelope(), Some(uid))
+    ui.separator();
+    let prev_snap = editor.brush.snap_to_surface;
+    ui.checkbox(&mut editor.brush.snap_to_surface, "Snap Z to surface");
+    if prev_snap != editor.brush.snap_to_surface {
+        if editor.brush.snap_to_surface {
+            editor.brush.target_z = 0;
         } else {
-            renderer.backmost_z_for(after.envelope(), Some(uid))
-        };
-        renderer.update_element(after.clone());
-        editor.history.push(EditAction::Replace { before, after });
-    }
-    if duplicate_clicked && let Some(uid) = editor.selected_uid {
-        duplicate_selected(&mut editor, &mut renderer, uid, &settings.lighting);
-    }
-    if delete_clicked && let Some(uid) = editor.selected_uid {
-        if let Some(removed) = renderer.remove_element(uid) {
-            editor.history.push(EditAction::Remove(removed));
+            editor.brush.target_z = editor.hovered_surface_z;
         }
-        editor.set_selected(None);
     }
 
-    settings.set_if_neq(edited_settings);
-    Ok(())
+    egui::Grid::new("brush_grid")
+        .num_columns(2)
+        .spacing([8.0, 6.0])
+        .show(ui, |ui| {
+            ui.label(if editor.brush.snap_to_surface {
+                "Z Offset"
+            } else {
+                "Target Z"
+            });
+            ui.add(egui::DragValue::new(&mut editor.brush.target_z).speed(0.2));
+            ui.end_row();
+
+            ui.label("Height");
+            ui.add(egui::DragValue::new(&mut editor.brush.height).speed(0.2));
+            ui.end_row();
+
+            ui.label("Alt Order");
+            ui.add(egui::DragValue::new(&mut editor.brush.altitude_order).speed(0.2));
+            ui.end_row();
+
+            ui.label("Layer");
+            ui.add(egui::DragValue::new(&mut editor.brush.layer).range(0..=127));
+            ui.end_row();
+
+            ui.label("Group");
+            ui.add(egui::DragValue::new(&mut editor.brush.group));
+            ui.end_row();
+
+            ui.label("Tint");
+            ui.color_edit_button_rgba_unmultiplied(&mut editor.brush.color);
+            ui.end_row();
+        });
 }
 
 #[derive(SystemParam)]
@@ -1005,20 +1217,15 @@ pub fn editor_input_system(params: EditorInputParams<'_, '_>) {
 
     if !wants_keyboard {
         if ctrl && keys.just_pressed(KeyCode::KeyZ) {
-            let selected = if shift {
-                editor.history.redo(&mut renderer)
+            if shift {
+                editor.redo(&mut renderer);
             } else {
-                editor.history.undo(&mut renderer)
-            };
-            editor.set_selected(selected);
+                editor.undo(&mut renderer);
+            }
         } else if ctrl && keys.just_pressed(KeyCode::KeyY) {
-            let selected = editor.history.redo(&mut renderer);
-            editor.set_selected(selected);
-        } else if ctrl
-            && keys.just_pressed(KeyCode::KeyD)
-            && let Some(uid) = editor.selected_uid
-        {
-            duplicate_selected(&mut editor, &mut renderer, uid, &settings.lighting);
+            editor.redo(&mut renderer);
+        } else if ctrl && keys.just_pressed(KeyCode::KeyD) {
+            editor.duplicate_selected(&mut renderer, &settings.lighting);
         } else if !ctrl {
             if keys.just_pressed(KeyCode::KeyV) {
                 editor.tool = EditorTool::Select;
@@ -1038,28 +1245,11 @@ pub fn editor_input_system(params: EditorInputParams<'_, '_>) {
                 0
             };
             if z_delta != 0 {
-                if editor.tool == EditorTool::Select
-                    && let Some(uid) = editor.selected_uid
-                    && let Some(before) = renderer.get_element(uid).cloned()
-                {
-                    let mut after = before.clone();
-                    after.cell_z = after.cell_z.saturating_add(z_delta);
-                    after.recompute_position(&mut renderer);
-                    after.retint(&settings.lighting);
-                    renderer.update_element(after.clone());
-                    editor.history.push(EditAction::Replace { before, after });
-                } else {
-                    editor.brush.target_z = editor.brush.target_z.saturating_add(z_delta);
-                }
+                editor.nudge_z(&mut renderer, &settings.lighting, z_delta);
             }
 
-            if (keys.just_pressed(KeyCode::Delete) || keys.just_pressed(KeyCode::Backspace))
-                && let Some(uid) = editor.selected_uid
-            {
-                if let Some(removed) = renderer.remove_element(uid) {
-                    editor.history.push(EditAction::Remove(removed));
-                }
-                editor.set_selected(None);
+            if keys.just_pressed(KeyCode::Delete) || keys.just_pressed(KeyCode::Backspace) {
+                editor.delete_selected(&mut renderer);
             }
         }
     }
@@ -1086,24 +1276,7 @@ pub fn editor_input_system(params: EditorInputParams<'_, '_>) {
                         &images,
                         elapsed,
                     ) {
-                        editor.brush.definition_id = Some(picked.definition_id);
-                        if editor.brush.snap_to_surface {
-                            editor.hovered_surface_z = picked.cell_z;
-                            editor.brush.target_z = 0;
-                        } else {
-                            editor.brush.target_z = picked.cell_z;
-                        }
-                        editor.brush.height = picked.height;
-                        editor.brush.altitude_order = picked.altitude_order;
-                        editor.brush.layer = picked.layer;
-                        editor.brush.group = picked.group;
-                        editor.brush.color = [
-                            picked.color.red,
-                            picked.color.green,
-                            picked.color.blue,
-                            picked.color.alpha,
-                        ];
-                        editor.tool = EditorTool::Place;
+                        editor.apply_eyedropper(picked);
                     }
                     continue;
                 }
@@ -1162,21 +1335,7 @@ pub fn editor_input_system(params: EditorInputParams<'_, '_>) {
                 }
             }
             ButtonState::Released => {
-                renderer.dragged_entity = None;
-                if let Some(drag) = editor.drag_state.take()
-                    && drag.current_cell != (drag.before.cell_x, drag.before.cell_y)
-                    && let Some(mut after) = renderer.get_element(drag.uid).cloned()
-                {
-                    after.cell_x = drag.current_cell.0;
-                    after.cell_y = drag.current_cell.1;
-                    after.recompute_position(&mut renderer);
-                    after.retint(&settings.lighting);
-                    renderer.update_element(after.clone());
-                    editor.history.push(EditAction::Replace {
-                        before: drag.before,
-                        after,
-                    });
-                }
+                editor.commit_drag(&mut renderer, &settings.lighting);
                 editor.painting_active = false;
                 editor.last_painted_cell = None;
                 editor.erasing_active = false;
@@ -1310,25 +1469,6 @@ impl PlacementContext<'_> {
         self.renderer.insert_element(elem.clone());
         self.editor.history.push(EditAction::Place(elem));
     }
-}
-
-fn duplicate_selected(
-    editor: &mut EditorState,
-    renderer: &mut MapRenderer,
-    uid: u64,
-    lighting: &LightingState,
-) {
-    let Some(mut dup) = renderer.get_element(uid).cloned() else {
-        return;
-    };
-    dup.uid = renderer.allocate_uid();
-    dup.cell_x += 1;
-    dup.id = None;
-    dup.recompute_position(renderer);
-    dup.retint(lighting);
-    editor.set_selected(Some(dup.uid));
-    renderer.insert_element(dup.clone());
-    editor.history.push(EditAction::Place(dup));
 }
 
 #[derive(SystemParam)]
@@ -1728,5 +1868,251 @@ mod tests {
 
         editor.finish_inspector_edit(&renderer);
         assert_eq!(editor.history.undo_len(), 0);
+    }
+
+    #[test]
+    fn history_push_clears_the_redo_stack() {
+        let mut renderer = test_renderer(Vec::new());
+        let mut history = EditorHistory::default();
+        let first = test_renderable(renderer.allocate_uid(), 5.0, 0);
+        renderer.insert_element(first.clone());
+        history.push(EditAction::Place(first));
+
+        assert_eq!(history.undo(&mut renderer), None);
+        assert!(history.can_redo());
+        history.push(EditAction::Place(test_renderable(2, 6.0, 1)));
+        assert!(!history.can_redo());
+        assert_eq!(history.undo_len(), 1);
+    }
+
+    #[test]
+    fn history_undo_redo_roundtrips_place_remove_and_replace() {
+        let mut renderer = test_renderer(Vec::new());
+        let mut history = EditorHistory::default();
+
+        let placed = test_renderable(renderer.allocate_uid(), 5.0, 0);
+        renderer.insert_element(placed.clone());
+        history.push(EditAction::Place(placed.clone()));
+        assert_eq!(history.undo(&mut renderer), None);
+        assert!(renderer.get_element(placed.uid).is_none());
+        assert_eq!(history.redo(&mut renderer), Some(placed.uid));
+        assert!(renderer.get_element(placed.uid).is_some());
+
+        let before = renderer.get_element(placed.uid).unwrap().clone();
+        let mut after = before.clone();
+        after.cell_x = 4;
+        after.recompute_position(&mut renderer);
+        renderer.update_element(after.clone());
+        history.push(EditAction::Replace { before, after });
+        assert_eq!(history.undo(&mut renderer), Some(placed.uid));
+        assert_eq!(renderer.get_element(placed.uid).unwrap().cell_x, 0);
+        assert_eq!(history.redo(&mut renderer), Some(placed.uid));
+        assert_eq!(renderer.get_element(placed.uid).unwrap().cell_x, 4);
+
+        let removed = renderer.get_element(placed.uid).unwrap().clone();
+        renderer.remove_element(placed.uid);
+        history.push(EditAction::Remove(removed));
+        assert_eq!(history.undo(&mut renderer), Some(placed.uid));
+        assert!(renderer.get_element(placed.uid).is_some());
+        assert_eq!(history.redo(&mut renderer), None);
+        assert!(renderer.get_element(placed.uid).is_none());
+    }
+
+    #[test]
+    fn effective_brush_z_respects_snap_and_saturates() {
+        let mut editor = EditorState {
+            hovered_surface_z: 120,
+            brush: BrushSettings {
+                target_z: -5,
+                ..BrushSettings::default()
+            },
+            ..EditorState::default()
+        };
+        assert_eq!(editor.effective_brush_z(), 115);
+        editor.brush.target_z = i16::MAX;
+        assert_eq!(editor.effective_brush_z(), i16::MAX);
+
+        editor.brush.snap_to_surface = false;
+        editor.brush.target_z = -42;
+        assert_eq!(editor.effective_brush_z(), -42);
+    }
+
+    #[test]
+    fn apply_eyedropper_copies_brush_and_switches_tool() {
+        let mut editor = EditorState::default();
+        let mut picked = test_renderable(1, 5.0, 0);
+        picked.definition_id = 42;
+        picked.cell_z = 7;
+        picked.height = 3;
+        picked.altitude_order = 2;
+        picked.layer = 4;
+        picked.group = 9;
+        picked.color = LinearRgba::new(0.25, 0.5, 0.75, 0.8);
+
+        editor.apply_eyedropper(&picked);
+        assert_eq!(editor.tool, EditorTool::Place);
+        assert_eq!(editor.brush.definition_id, Some(42));
+        assert_eq!(editor.hovered_surface_z, 7);
+        assert_eq!(editor.brush.target_z, 0);
+        assert_eq!(editor.brush.height, 3);
+        assert_eq!(editor.brush.altitude_order, 2);
+        assert_eq!(editor.brush.layer, 4);
+        assert_eq!(editor.brush.group, 9);
+        assert_eq!(editor.brush.color, [0.25, 0.5, 0.75, 0.8]);
+
+        editor.brush.snap_to_surface = false;
+        picked.cell_z = -4;
+        editor.apply_eyedropper(&picked);
+        assert_eq!(editor.brush.target_z, -4);
+    }
+
+    #[test]
+    fn duplicate_selected_offsets_and_records_placement() {
+        let mut renderer = test_renderer(vec![test_renderable(1, 5.0, 0)]);
+        let mut editor = EditorState::default();
+        editor.set_selected(Some(1));
+
+        editor.duplicate_selected(&mut renderer, &LightingState::default());
+        assert_eq!(editor.selected_uid, Some(2));
+        let dup = renderer.get_element(2).unwrap();
+        assert_eq!(dup.cell_x, 1);
+        assert_eq!(dup.definition_id, 1);
+        assert_eq!(editor.history.undo_len(), 1);
+
+        editor.undo(&mut renderer);
+        assert!(renderer.get_element(2).is_none());
+    }
+
+    #[test]
+    fn delete_selected_removes_element_and_cancels_drag() {
+        let mut renderer = test_renderer(vec![test_renderable(1, 5.0, 0)]);
+        let before = renderer.get_element(1).unwrap().clone();
+        let mut editor = EditorState::default();
+        editor.set_selected(Some(1));
+        editor.drag_state = Some(DragState {
+            uid: 1,
+            before,
+            cell_offset: (0, 0),
+            current_cell: (2, 3),
+        });
+        let entity = World::new().spawn_empty().id();
+        renderer.dragged_entity = Some(entity);
+
+        editor.delete_selected(&mut renderer);
+        assert_eq!(editor.selected_uid, None);
+        assert!(editor.drag_state.is_none());
+        assert!(renderer.dragged_entity.is_none());
+        assert!(renderer.get_element(1).is_none());
+        assert_eq!(editor.history.undo_len(), 1);
+
+        editor.undo(&mut renderer);
+        assert!(renderer.get_element(1).is_some());
+        assert_eq!(editor.selected_uid, Some(1));
+    }
+
+    #[test]
+    fn nudge_z_updates_selection_or_brush() {
+        let mut renderer = test_renderer(vec![test_renderable(1, 5.0, 0)]);
+        let mut editor = EditorState::default();
+        let lighting = LightingState::default();
+        editor.tool = EditorTool::Select;
+        editor.set_selected(Some(1));
+
+        editor.nudge_z(&mut renderer, &lighting, 2);
+        assert_eq!(renderer.get_element(1).unwrap().cell_z, 2);
+        assert_eq!(editor.history.undo_len(), 1);
+
+        editor.tool = EditorTool::Place;
+        editor.brush.target_z = 10;
+        editor.nudge_z(&mut renderer, &lighting, -3);
+        assert_eq!(editor.brush.target_z, 7);
+        assert_eq!(renderer.get_element(1).unwrap().cell_z, 2);
+    }
+
+    #[test]
+    fn commit_drag_commits_moved_cell_once() {
+        let mut renderer = test_renderer(vec![test_renderable(1, 5.0, 0)]);
+        let lighting = LightingState::default();
+        let mut editor = EditorState::default();
+
+        let before = renderer.get_element(1).unwrap().clone();
+        editor.drag_state = Some(DragState {
+            uid: 1,
+            before,
+            cell_offset: (0, 0),
+            current_cell: (3, 4),
+        });
+        editor.commit_drag(&mut renderer, &lighting);
+        assert_eq!(renderer.get_element(1).unwrap().cell_x, 3);
+        assert_eq!(renderer.get_element(1).unwrap().cell_y, 4);
+        assert_eq!(editor.history.undo_len(), 1);
+        assert!(renderer.dragged_entity.is_none());
+
+        // Releasing without moving the cell records no duplicate action.
+        let before = renderer.get_element(1).unwrap().clone();
+        editor.drag_state = Some(DragState {
+            uid: 1,
+            before,
+            cell_offset: (0, 0),
+            current_cell: (3, 4),
+        });
+        editor.commit_drag(&mut renderer, &lighting);
+        assert_eq!(editor.history.undo_len(), 1);
+    }
+
+    #[test]
+    fn reset_for_map_clears_transient_state_and_history() {
+        let renderer = test_renderer(vec![test_renderable(1, 5.0, 0)]);
+        let mut editor = EditorState::default();
+        editor.set_selected(Some(1));
+        editor
+            .history
+            .push(EditAction::Place(test_renderable(99, 0.0, 0)));
+        editor.painting_active = true;
+        editor.erasing_active = true;
+        editor.last_painted_cell = Some((1, 2));
+        editor.brush.snap_to_surface = false;
+        editor.brush.target_z = 9;
+        editor.brush.definition_id = None;
+
+        editor.reset_for_map(42, &renderer);
+        assert_eq!(editor.last_map_id, Some(42));
+        assert_eq!(editor.selected_uid, None);
+        assert!(editor.drag_state.is_none());
+        assert!(!editor.painting_active);
+        assert!(!editor.erasing_active);
+        assert_eq!(editor.last_painted_cell, None);
+        assert_eq!(editor.history.undo_len(), 0);
+        assert!(editor.inspector_before.is_none());
+        assert_eq!(editor.brush.definition_id, Some(1));
+        assert_eq!(editor.brush.target_z, renderer.default_ground_z());
+        assert!(editor.egui_textures.is_empty());
+    }
+
+    #[test]
+    fn line_geometry_computes_midpoint_length_and_angle() {
+        let color = Color::WHITE;
+        let spec = LineSpec {
+            a: Vec2::new(0.0, 0.0),
+            b: Vec2::new(3.0, 4.0),
+            thickness: 2.0,
+            z: 7.0,
+            color,
+        };
+        let (size, transform, out_color) = line_geometry(spec).unwrap();
+        assert_eq!(size, Vec2::new(5.0, 2.0));
+        assert_eq!(transform.translation, Vec3::new(1.5, 2.0, 7.0));
+        assert_eq!(out_color, color);
+        let expected = Quat::from_rotation_z(4.0_f32.atan2(3.0));
+        assert!(transform.rotation.dot(expected).abs() > 0.999_999);
+
+        let degenerate = LineSpec {
+            a: Vec2::ZERO,
+            b: Vec2::new(0.0005, 0.0),
+            thickness: 1.0,
+            z: 0.0,
+            color,
+        };
+        assert!(line_geometry(degenerate).is_none());
     }
 }
