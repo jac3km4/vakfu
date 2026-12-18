@@ -16,7 +16,8 @@ use rstar::{AABB, RTree, RTreeObject};
 use crate::assets::{
     Animation, DayLightTable, Frames, GroupVisibility, LightDef, LightMap, LightingState, Map,
     MapChunk, MapSpriteDefinition, MapSpriteLibrary, TINT_SCALE, TgamMaskLibrary, element_hashcode,
-    iso_to_screen, open_archive, round_up_to_power_of_two, screen_to_iso, sorted_altitude_order,
+    open_archive, round_up_to_power_of_two, screen_to_iso, sorted_altitude_order,
+    sprite_screen_position,
 };
 use crate::camera::{CameraController, MainCamera, WORLD_LAYER};
 use crate::settings::MapViewSettings;
@@ -149,6 +150,12 @@ pub struct RenderableSpec<'a> {
     pub lighting: &'a LightingState,
 }
 
+/// Multiplies `color`'s RGB channels by a light colour, preserving alpha.
+fn apply_light(color: LinearRgba, light: [f32; 3]) -> LinearRgba {
+    let [r, g, b] = light;
+    LinearRgba::new(color.red * r, color.green * g, color.blue * b, color.alpha)
+}
+
 impl MapRenderer {
     pub fn new(map: &Map, sprites: &MapSpriteLibrary, light_map: LightMap) -> Self {
         let mut elements = map
@@ -194,10 +201,14 @@ impl MapRenderer {
                 };
                 let before_mobile = def.flags().is_before_mobile();
 
-                let (x, y) = elem.screen_position();
                 let (origin_x, origin_y) = def.origin();
-                let x = x - origin_x as f32;
-                let y = y + origin_y as f32;
+                let (x, y) = sprite_screen_position(
+                    elem.cell_x(),
+                    elem.cell_y(),
+                    elem.cell_z(),
+                    elem.height(),
+                    (origin_x, origin_y),
+                );
                 let z = spread_z(z_index, total_elements);
 
                 // Preserve the asset format's established mapping: size() is
@@ -214,10 +225,7 @@ impl MapRenderer {
                     light_map.get_color(elem.cell_x(), elem.cell_y(), group.layer() as i32);
                 let [r, g, b, a] = elem.color().to_f32_array();
                 let color = LinearRgba::new(r, g, b, a);
-                let color_tinted = {
-                    let [r, g, b] = light_def.effective_day_color();
-                    LinearRgba::new(color.red * r, color.green * g, color.blue * b, color.alpha)
-                };
+                let color_tinted = apply_light(color, light_def.effective_day_color());
 
                 let uid = next_uid;
                 next_uid += 1;
@@ -590,10 +598,8 @@ impl MapRenderer {
             lighting,
         } = spec;
         let uid = self.allocate_uid();
-        let (sx, sy) = iso_to_screen(cell_x, cell_y, i32::from(cell_z) - i32::from(height));
         let (origin_x, origin_y) = def.origin();
-        let x = sx - origin_x as f32;
-        let y = sy + origin_y as f32;
+        let (x, y) = sprite_screen_position(cell_x, cell_y, cell_z, height, (origin_x, origin_y));
         let (sample_width, sample_height) = def.size();
         let (display_width, display_height) = def.texture_size();
         let before_mobile = def.flags().is_before_mobile();
@@ -608,12 +614,9 @@ impl MapRenderer {
         );
         let z = self.place_z(envelope, hashcode, None);
         let light = *self.light_map.get_color(cell_x, cell_y, layer as i32);
-        let [lr, lg, lb] = lighting.shade_at(&light, cell_x as f32, cell_y as f32);
-        let color_tinted = LinearRgba::new(
-            color.red * lr,
-            color.green * lg,
-            color.blue * lb,
-            color.alpha,
+        let color_tinted = apply_light(
+            color,
+            lighting.shade_at(&light, cell_x as f32, cell_y as f32),
         );
 
         Renderable {
@@ -925,13 +928,15 @@ impl PartialEq for Renderable {
 impl Renderable {
     /// Recomputes world-space `position` and `hashcode` from `cell_x`, `cell_y`, `cell_z`, `height`, `altitude_order`.
     pub fn recompute_position(&mut self, renderer: &mut MapRenderer) {
-        let (sx, sy) = iso_to_screen(
+        let (x, y) = sprite_screen_position(
             self.cell_x,
             self.cell_y,
-            i32::from(self.cell_z) - i32::from(self.height),
+            self.cell_z,
+            self.height,
+            self.origin,
         );
-        self.position.x = sx - self.origin.0 as f32;
-        self.position.y = sy + self.origin.1 as f32;
+        self.position.x = x;
+        self.position.y = y;
         self.hashcode = element_hashcode(
             self.cell_x,
             self.cell_y,
@@ -946,12 +951,9 @@ impl Renderable {
 
     /// Recomputes the cached lit colour from `color` and the current lighting.
     pub fn retint(&mut self, lighting: &LightingState) {
-        let [r, g, b] = lighting.shade_at(&self.light, self.cell_x as f32, self.cell_y as f32);
-        self.color_tinted = LinearRgba::new(
-            self.color.red * r,
-            self.color.green * g,
-            self.color.blue * b,
-            self.color.alpha,
+        self.color_tinted = apply_light(
+            self.color,
+            lighting.shade_at(&self.light, self.cell_x as f32, self.cell_y as f32),
         );
     }
 }
@@ -1612,6 +1614,54 @@ pub fn atlas_layout(renderable: &Renderable) -> TextureAtlasLayout {
     atlas_layout_parts(renderable.texture_size, &renderable.animation)
 }
 
+/// Normalized `[min_uv, max_uv]` rectangle of the first frame of `def`.
+pub fn first_frame_uv_rect(def: &MapSpriteDefinition) -> ([f32; 2], [f32; 2]) {
+    first_frame_uv_rect_for(def.size(), &def.animation())
+}
+
+fn first_frame_uv_rect_for(sample_size: (u16, u16), animation: &Animation) -> ([f32; 2], [f32; 2]) {
+    let (sample_width, sample_height) = sample_size;
+    let (canvas, rect) = match animation {
+        Animation::None => (
+            (
+                round_up_to_power_of_two(u32::from(sample_width.max(1))),
+                round_up_to_power_of_two(u32::from(sample_height.max(1))),
+            ),
+            (
+                (0.0, 0.0),
+                (f32::from(sample_width), f32::from(sample_height)),
+            ),
+        ),
+        Animation::Frames(frames) => {
+            let canvas = (
+                round_up_to_power_of_two(u32::from(frames.full_width())),
+                round_up_to_power_of_two(u32::from(frames.full_height())),
+            );
+            let rect = match frames.iter().next() {
+                Some(frame) => (
+                    (f32::from(frame.x), f32::from(frame.y)),
+                    (
+                        f32::from(frame.x) + f32::from(frames.width()),
+                        f32::from(frame.y) + f32::from(frames.height()),
+                    ),
+                ),
+                None => (
+                    (0.0, 0.0),
+                    (f32::from(sample_width), f32::from(sample_height)),
+                ),
+            };
+            (canvas, rect)
+        }
+    };
+    let canvas_width = canvas.0.max(1) as f32;
+    let canvas_height = canvas.1.max(1) as f32;
+    let ((min_x, min_y), (max_x, max_y)) = rect;
+    (
+        [min_x / canvas_width, min_y / canvas_height],
+        [max_x / canvas_width, max_y / canvas_height],
+    )
+}
+
 /// Returns the shared image handle and atlas layout for a definition,
 /// creating and caching them on first use.
 fn ensure_sprite_asset(
@@ -1689,6 +1739,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::assets::iso_to_screen;
     use crate::test_support::{test_renderable, test_renderer};
 
     fn pending_task(pool: &bevy::tasks::TaskPool) -> MapLoadTask {
@@ -1782,6 +1833,34 @@ mod tests {
                     max: UVec2::new(40, 24),
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn first_frame_uv_rect_handles_static_animated_and_empty_frames() {
+        use byte::TryRead;
+        use byte::ctx::LittleEndian;
+
+        assert_eq!(
+            first_frame_uv_rect_for((30, 20), &Animation::None),
+            ([0.0, 0.0], [30.0 / 32.0, 20.0 / 32.0])
+        );
+
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&300u32.to_le_bytes()); // total_time
+        for value in [20u16, 12, 40, 24, 100, 4, 8] {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        let (frames, _) = Frames::try_read(&bytes, (LittleEndian, 1u8)).unwrap();
+        assert_eq!(
+            first_frame_uv_rect_for((20, 12), &Animation::Frames(Arc::new(frames))),
+            ([4.0 / 64.0, 8.0 / 32.0], [24.0 / 64.0, 20.0 / 32.0])
+        );
+
+        let empty = Frames::new_for_test(0, Vec::new());
+        assert_eq!(
+            first_frame_uv_rect_for((20, 12), &Animation::Frames(Arc::new(empty))),
+            ([0.0, 0.0], [20.0 / 16.0, 12.0 / 16.0])
         );
     }
 

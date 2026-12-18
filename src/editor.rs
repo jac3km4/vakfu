@@ -12,15 +12,15 @@ use hashbrown::HashMap;
 use rstar::RTreeObject;
 
 use crate::assets::{
-    Animation, DayLightTable, LightingState, MapSpriteDefinition, iso_cell_diamond, iso_to_screen,
-    round_up_to_power_of_two, screen_to_iso,
+    DayLightTable, LightingState, MapSpriteDefinition, iso_cell_diamond, iso_to_screen,
+    screen_to_iso, sprite_screen_position,
 };
 use crate::camera::{
     CameraController, EguiInputState, MainCamera, OVERLAY_LAYER, egui_input_state,
 };
 use crate::render::{
     ChangeMapEvent, GroupVisibilityState, MapCatalog, MapRenderer, MapSprite, Renderable,
-    RenderableSpec, premultiplied_tint,
+    RenderableSpec, first_frame_uv_rect, premultiplied_tint,
 };
 use crate::settings::{MapViewSettings, lighting_controls_ui, map_selector_ui};
 
@@ -609,7 +609,6 @@ pub fn editor_ui_system(params: EditorUiParams<'_, '_>) -> Result {
                                 }
 
                                 let inner = rect.shrink(PALETTE_TILE_PAD);
-                                let (sw, sh) = def.size();
                                 let (dw, dh) = def.texture_size();
                                 let aspect = if dh > 0 {
                                     f32::from(dw) / f32::from(dh)
@@ -626,42 +625,11 @@ pub fn editor_ui_system(params: EditorUiParams<'_, '_>) -> Result {
                                     EguiVec2::new(img_w, img_h),
                                 );
 
-                                let pow2 =
-                                    |v: u16| round_up_to_power_of_two(u32::from(v.max(1))) as f32;
-                                // The atlas canvas follows the padded TGAM
-                                // dimensions: the sampled rectangle for static
-                                // sprites, the full sheet for animated ones.
-                                let (tw, th) = match def.animation() {
-                                    Animation::None => (pow2(sw), pow2(sh)),
-                                    Animation::Frames(frames) => {
-                                        (pow2(frames.full_width()), pow2(frames.full_height()))
-                                    }
-                                };
-                                let uv = match def.animation() {
-                                    Animation::None => EguiRect::from_min_max(
-                                        Pos2::ZERO,
-                                        Pos2::new(f32::from(sw) / tw, f32::from(sh) / th),
-                                    ),
-                                    Animation::Frames(frames) => {
-                                        if let Some(first) = frames.iter().next() {
-                                            EguiRect::from_min_max(
-                                                Pos2::new(
-                                                    f32::from(first.x) / tw,
-                                                    f32::from(first.y) / th,
-                                                ),
-                                                Pos2::new(
-                                                    f32::from(first.x + frames.width()) / tw,
-                                                    f32::from(first.y + frames.height()) / th,
-                                                ),
-                                            )
-                                        } else {
-                                            EguiRect::from_min_max(
-                                                Pos2::ZERO,
-                                                Pos2::new(f32::from(sw) / tw, f32::from(sh) / th),
-                                            )
-                                        }
-                                    }
-                                };
+                                let (min_uv, max_uv) = first_frame_uv_rect(def);
+                                let uv = EguiRect::from_min_max(
+                                    Pos2::new(min_uv[0], min_uv[1]),
+                                    Pos2::new(max_uv[0], max_uv[1]),
+                                );
 
                                 ui.painter().image(tex_id, img_rect, uv, Color32::WHITE);
 
@@ -1207,13 +1175,15 @@ pub fn editor_input_system(params: EditorInputParams<'_, '_>) {
                 if let Some(entity) = drag.before.id
                     && let Ok(mut transform) = sprites.get_mut(entity)
                 {
-                    let (sx, sy) = iso_to_screen(
+                    let (x, y) = sprite_screen_position(
                         target_x,
                         target_y,
-                        i32::from(drag.before.cell_z) - i32::from(drag.before.height),
+                        drag.before.cell_z,
+                        drag.before.height,
+                        drag.before.origin,
                     );
-                    transform.translation.x = sx - f32::from(drag.before.origin.0);
-                    transform.translation.y = sy + f32::from(drag.before.origin.1);
+                    transform.translation.x = x;
+                    transform.translation.y = y;
                 }
             }
         } else if editor.painting_active
@@ -1388,13 +1358,8 @@ pub fn editor_ghost_system(params: EditorGhostParams<'_, '_>) {
         return;
     };
     let eff_z = editor.effective_brush_z();
-    let (sx, sy) = iso_to_screen(
-        cell_x,
-        cell_y,
-        i32::from(eff_z) - i32::from(editor.brush.height),
-    );
-    let (ox, oy) = def.origin();
-    let pos = Vec3::new(sx - ox as f32, sy + oy as f32, 900.0);
+    let (x, y) = sprite_screen_position(cell_x, cell_y, eff_z, editor.brush.height, def.origin());
+    let pos = Vec3::new(x, y, 900.0);
     let [r, g, b, a] = editor.brush.color;
     let ghost_color = premultiplied_tint(LinearRgba::new(r, g, b, a * 0.55));
 
@@ -1535,12 +1500,7 @@ pub fn editor_overlay_system(
             .map(|drag| drag.current_cell)
             .unwrap_or((elem.cell_x, elem.cell_y));
         let (x, y) = if dragging.is_some() {
-            let (sx, sy) = iso_to_screen(
-                cell_x,
-                cell_y,
-                i32::from(elem.cell_z) - i32::from(elem.height),
-            );
-            (sx - f32::from(elem.origin.0), sy + f32::from(elem.origin.1))
+            sprite_screen_position(cell_x, cell_y, elem.cell_z, elem.height, elem.origin)
         } else {
             (elem.position.x, elem.position.y)
         };

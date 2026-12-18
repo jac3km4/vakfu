@@ -452,6 +452,21 @@ pub fn iso_to_screen(x: i32, y: i32, height: i32) -> (f32, f32) {
     (fx, fy)
 }
 
+/// Computes the top-left world-space anchor of a sprite placed at a cell.
+///
+/// The sprite's `origin` offsets it relative to the cell centre, matching the
+/// anchor used by both the map renderer and the editor overlays.
+pub fn sprite_screen_position(
+    cell_x: i32,
+    cell_y: i32,
+    cell_z: i16,
+    height: u8,
+    origin: (i16, i16),
+) -> (f32, f32) {
+    let (sx, sy) = iso_to_screen(cell_x, cell_y, i32::from(cell_z) - i32::from(height));
+    (sx - f32::from(origin.0), sy + f32::from(origin.1))
+}
+
 /// Converts world/screen coordinates `(wx, wy)` at a given `height` back to the nearest isometric cell `(x, y)`.
 pub fn screen_to_iso(wx: f32, wy: f32, height: i32) -> (i32, i32) {
     let half_w = CELL_WIDTH as f32 / 2.0;
@@ -540,6 +555,17 @@ mod tests {
         let (x2, y2) = iso_to_screen(2, 0, 0);
         assert_eq!(x2, 86.0);
         assert_eq!(y2, -43.0);
+    }
+
+    #[test]
+    fn sprite_screen_position_accounts_for_height_and_origin() {
+        let (sx, sy) = iso_to_screen(2, -1, 1 - 2);
+        assert_eq!(
+            sprite_screen_position(2, -1, 1, 2, (5, -7)),
+            (sx - 5.0, sy - 7.0)
+        );
+        let (sx, sy) = iso_to_screen(0, 0, 0);
+        assert_eq!(sprite_screen_position(0, 0, 0, 0, (0, 0)), (sx, sy));
     }
 
     #[test]

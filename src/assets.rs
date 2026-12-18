@@ -23,7 +23,7 @@ use hashbrown::HashMap;
 pub use light::{LightDef, LightMap, LightingState, PointLight2d};
 pub use map::{
     Map, MapChunk, MapElementDetails, Rgba, TINT_SCALE, element_hashcode, iso_cell_diamond,
-    iso_to_screen, screen_to_iso, sorted_altitude_order,
+    iso_to_screen, screen_to_iso, sorted_altitude_order, sprite_screen_position,
 };
 pub use sprite::{Animation, Frames, MapSpriteDefinition, MapSpriteLibrary};
 pub use tgam::{Tgam, TgamMask, round_up_to_power_of_two};
