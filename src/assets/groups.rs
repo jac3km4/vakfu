@@ -44,11 +44,20 @@ impl GroupVisibility {
         for _ in 0..count {
             let from = bytes.read::<i16>(offset, LittleEndian)?;
             let layers = bytes.read::<i16>(offset, LittleEndian)?;
-            let base = from.unsigned_abs() as usize * layer_count;
+            if layers < 0 {
+                return Err(byte::Error::BadInput {
+                    err: "negative group layer count",
+                });
+            }
+            let from_idx = usize::from(from.unsigned_abs());
+            let row = (from_idx < layer_count).then_some(from_idx * layer_count);
             for _ in 0..layers {
                 let layer = bytes.read::<i16>(offset, LittleEndian)?;
-                if let Some(bit) = visible.get_mut(base + layer.unsigned_abs() as usize) {
-                    *bit = true;
+                let layer_idx = usize::from(layer.unsigned_abs());
+                if let Some(row) = row
+                    && layer_idx < layer_count
+                {
+                    visible[row + layer_idx] = true;
                 }
             }
         }
@@ -79,12 +88,16 @@ impl GroupVisibility {
         if from == 0 {
             return layer <= 0;
         }
-        let from = from.unsigned_abs() as usize;
-        let layer = layer.unsigned_abs() as usize;
-        self.visible
-            .get(from * self.layer_count + layer)
-            .copied()
-            .unwrap_or(false)
+        let Ok(from) = usize::try_from(from.unsigned_abs()) else {
+            return false;
+        };
+        let Ok(layer) = usize::try_from(layer.unsigned_abs()) else {
+            return false;
+        };
+        if from >= self.layer_count || layer >= self.layer_count {
+            return false;
+        }
+        self.visible[from * self.layer_count + layer]
     }
 
     /// Returns the number of group keys in the visibility matrix.
@@ -157,6 +170,55 @@ mod tests {
         push_u16(&mut bytes, 0); // layer_count -> 1
         push_u16(&mut bytes, 0); // no entries
         bytes
+    }
+
+    #[test]
+    fn out_of_range_layers_do_not_bleed_between_rows() {
+        // layer_count -> 3; setting (from=1, layer=3) must not land on row 2.
+        let mut bytes = Vec::new();
+        push_u16(&mut bytes, 2);
+        push_u16(&mut bytes, 1);
+        push_i16(&mut bytes, 1);
+        push_i16(&mut bytes, 1);
+        push_i16(&mut bytes, 3);
+
+        let visibility = GroupVisibility::parse(&bytes).unwrap();
+        assert_eq!(visibility.layer_count(), 3);
+        assert!(!visibility.layer_visible(2, 0));
+        assert!(!visibility.layer_visible(1, 3));
+    }
+
+    #[test]
+    fn layer_visible_bounds_large_and_negative_keys() {
+        let visibility = GroupVisibility::parse(&empty_visibility()).unwrap();
+        assert!(!visibility.layer_visible(i32::MIN, i32::MAX));
+        assert!(!visibility.layer_visible(i32::MAX, i32::MIN));
+        assert!(!visibility.layer_visible(2000, 0));
+        assert!(!visibility.layer_visible(1, 1));
+    }
+
+    #[test]
+    fn rejects_negative_layer_counts_and_skips_out_of_range_rows() {
+        let mut bytes = Vec::new();
+        push_u16(&mut bytes, 0); // layer_count -> 1
+        push_u16(&mut bytes, 1);
+        push_i16(&mut bytes, 1);
+        push_i16(&mut bytes, -1);
+        assert!(matches!(
+            GroupVisibility::parse(&bytes),
+            Err(byte::Error::BadInput { .. })
+        ));
+
+        // An out-of-range `from` row is ignored instead of indexing the matrix.
+        let mut bytes = Vec::new();
+        push_u16(&mut bytes, 0);
+        push_u16(&mut bytes, 1);
+        push_i16(&mut bytes, 2);
+        push_i16(&mut bytes, 1);
+        push_i16(&mut bytes, 0);
+        let visibility = GroupVisibility::parse(&bytes).unwrap();
+        assert!(!visibility.layer_visible(1, 0));
+        assert!(!visibility.layer_visible(2, 0));
     }
 
     fn open_groups(path: &Path) -> Result<Option<GroupVisibility>, AssetError> {
